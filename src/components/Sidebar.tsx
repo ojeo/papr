@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
+import { useMarkAllRead } from "../hooks/useMarkAllRead";
+import { scopedMarkAllReadRequest, type AnchorRect } from "../lib/markAllRead";
 import { withUndo, reportError } from "../toast";
 import { isMac, modCombo } from "../lib/platform";
 import { tagColor, TAG_PALETTE } from "../lib/tagColors";
@@ -93,6 +95,7 @@ export default function Sidebar({
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions();
+  const markAllRead = useMarkAllRead();
   const query = useUi((s) => s.query);
   const select = useUi((s) => s.select);
   const showCounts = useUi((s) => s.prefs.showSidebarCounts);
@@ -132,6 +135,27 @@ export default function Sidebar({
         onToast(ok);
       })
       .catch((e) => reportError(e));
+
+  // ── bulk mark-read requests from the feed / folder menus ──
+  // The bubble is anchored to the menu item that was activated (its rect is
+  // captured before the menu closes, for mouse and keyboard activation alike),
+  // and stays inside the sidebar so it never covers the reader. The rect ref
+  // is written synchronously by onItemActivate just before markAllFromMenu runs.
+  const sidebarElRef = useRef<HTMLDivElement>(null);
+  const capturedMenuRect = useRef<AnchorRect | null>(null);
+  const markAllFromMenu = (
+    kind: "feed" | "folder",
+    id: number,
+    scope: string,
+  ) => {
+    const rect = capturedMenuRect.current;
+    capturedMenuRect.current = null;
+    markAllRead.request(scopedMarkAllReadRequest(kind, id, scope), {
+      target: rect,
+      boundary: sidebarElRef.current,
+      boundarySelector: ".sidebar",
+    });
+  };
 
   // Destructive feed/folder/tag deletes run behind an Undo window: the row
   // disappears at once, but the irreversible backend call is deferred ~6s so
@@ -283,11 +307,7 @@ export default function Sidebar({
       {
         icon: "check-all",
         label: t("sidebar.markAllRead"),
-        onClick: () =>
-          guard(
-            api.markAllRead({ kind: "feed", value: f.id }),
-            t("sidebar.toastMarkedAllRead"),
-          ),
+        onClick: () => markAllFromMenu("feed", f.id, f.title),
       },
       {
         icon: "refresh",
@@ -328,11 +348,7 @@ export default function Sidebar({
     {
       icon: "check-all",
       label: t("sidebar.markAllRead"),
-      onClick: () =>
-        guard(
-          api.markAllRead({ kind: "folder", value: folder.id }),
-          t("sidebar.toastMarkedAllRead"),
-        ),
+      onClick: () => markAllFromMenu("folder", folder.id, folder.name),
     },
     {
       icon: "refresh",
@@ -535,7 +551,7 @@ export default function Sidebar({
   );
 
   return (
-    <div className="sidebar" role="navigation">
+    <div className="sidebar" role="navigation" ref={sidebarElRef}>
       {isMac && <div className="titlebar" data-tauri-drag-region />}
 
       {isMac && (
@@ -860,6 +876,21 @@ export default function Sidebar({
                 ? folderMenu(menu.folder)
                 : tagMenu(menu.tag)
           }
+          onItemActivate={(item, el) => {
+            if (!("label" in item) || item.label !== t("sidebar.markAllRead")) {
+              capturedMenuRect.current = null;
+              return;
+            }
+            const r = el.getBoundingClientRect();
+            capturedMenuRect.current = {
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+              width: r.width,
+              height: r.height,
+            };
+          }}
           onClose={() => setMenu(null)}
         />
       )}

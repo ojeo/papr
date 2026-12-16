@@ -252,6 +252,8 @@
       "markReadOnOpen": "記事を開いたときに既読にする",
       "markReadOnScroll": "最後までスクロールしたときに既読にする",
       "markReadOnScrollDesc": "長いリストをすばやく流し読みするのに便利です",
+      "confirmMarkAllRead": "すべて既読にする前に確認する",
+      "confirmMarkAllReadDesc": "一括で既読にする前に確認の吹き出しを表示します（画面は暗くせず操作も可能）。オフにするとすぐに実行されます",
       "startup": "起動",
       "launchAtLogin": "ログイン時に起動",
       "launchAtLoginDesc": "システムへのログイン後、Papr をバックグラウンドで自動起動します",
@@ -604,6 +606,8 @@
     "freshrssLoginFailed": "ログインに失敗しました。サーバー URL・ユーザー名・パスワードを確認してください",
     "freshrssNoToken": "サーバーが認証トークンを返しませんでした",
     "freshrssNotConnected": "同期サーバーに接続されていません",
+    "syncInvalidResponse": "同期サーバーから予期しない応答が返りました。ローカルの閲覧状態は変更していません",
+    "syncIncomplete": "同期サーバーの応答が不完全でした。ローカルの閲覧状態は変更していません",
     "youtubeChannelNotFound": "そのページで YouTube チャンネル ID が見つかりませんでした",
     "newsletterMissingFields": "IMAP ホスト・ユーザー名・パスワードを入力してください",
     "newsletterPollTimeout": "IMAP サーバーが時間内に応答しませんでした。ホスト・ポート・ネットワークを確認してください",
@@ -634,5 +638,11 @@
     "upToDate": "最新バージョンです",
     "checking": "確認中…",
     "checkButton": "アップデートを確認"
+  },
+  "markAllReadConfirm": {
+    "title": "すべて既読にしますか？",
+    "message": "「{{scope}}」の記事をすべて既読にします。あとから未読に戻すこともできます。",
+    "confirm": "すべて既読にする",
+    "close": "確認を閉じる"
   }
 }

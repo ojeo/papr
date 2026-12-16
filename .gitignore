@@ -32,3 +32,4 @@ a.out
 *.njsproj
 *.sln
 *.sw?
+ref/

@@ -26,10 +26,14 @@ interface Props {
   y: number;
   items: MenuEntry[];
   onClose: () => void;
+  /** Fires when an item is activated, before the menu closes. Lets a caller
+   *  snapshot the item's rect to anchor a follow-up bubble at the exact place
+   *  the user just clicked. The second argument is the activated menu item. */
+  onItemActivate?: (item: MenuEntry, el: HTMLElement) => void;
 }
 
 /** Floating context menu, clamped inside the viewport — design `.ctx-menu`. */
-export default function ContextMenu({ x, y, items, onClose }: Props) {
+export default function ContextMenu({ x, y, items, onClose, onItemActivate }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
 
@@ -96,7 +100,8 @@ export default function ContextMenu({ x, y, items, onClose }: Props) {
             role="menuitem"
             tabIndex={-1}
             style={it.danger ? { color: "oklch(0.55 0.17 28)" } : undefined}
-            onClick={() => {
+            onClick={(e) => {
+              onItemActivate?.(it, e.currentTarget);
               it.onClick();
               onClose();
             }}

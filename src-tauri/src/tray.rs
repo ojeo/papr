@@ -188,6 +188,25 @@ fn handle_event(app: &AppHandle, event: MenuEvent) {
         "tray_markall" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
+                // Respect the mirrored "confirm before mark all as read"
+                // preference (default on when missing). With confirmation
+                // enabled the native side cannot draw the themed confirmation
+                // bubble, so surface the window and ask the webview to show it; only
+                // an explicit "0" runs the bulk update straight from here.
+                let confirm = {
+                    let state = app.state::<AppState>();
+                    let conn = state.db.lock().await;
+                    db::get_setting(&conn, "confirm_mark_all_read")
+                        .ok()
+                        .flatten()
+                        .map(|v| v != "0")
+                        .unwrap_or(true)
+                };
+                if confirm {
+                    show_window(&app);
+                    let _ = app.emit("tray-mark-all-read", ());
+                    return;
+                }
                 {
                     let state = app.state::<AppState>();
                     let conn = state.db.lock().await;

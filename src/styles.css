@@ -779,6 +779,8 @@ button { font-family: inherit; }
 }
 .list-meta-btn:hover { background: var(--hover); color: var(--ink-2); }
 .list-meta-btn.on { color: var(--ink); background: var(--hover); }
+/* Trigger whose anchored confirmation bubble is currently open. */
+.list-meta-btn--mark-all.confirming { color: var(--accent-ink); background: var(--accent-soft); }
 
 .list-scroll {
   flex: 1;
@@ -1483,7 +1485,9 @@ button { font-family: inherit; }
   inset: 0;
   z-index: 20;
 }
-.window.focus .article { max-width: 720px; }
+/* Focus mode keeps the same user-configured reading measure as the regular
+   reader — the slider now goes well past the old 720px cap. */
+.window.focus .article { max-width: var(--reader-width, 680px); }
 /* In focus mode the reader is the leftmost pane, so its toolbar must clear
    the macOS traffic-light buttons — which also reveal on hover in fullscreen. */
 .window.focus .reader-toolbar {
@@ -2549,6 +2553,104 @@ button { font-family: inherit; }
   background: var(--panel);
   border-top: 1px solid var(--hair);
 }
+
+
+/* Non-modal, anchored second-confirmation bubble for bulk mark-all-read.
+   It points at the trigger that asked for confirmation (button, menu item or
+   captured row rect). Deliberately NOT a dialog: no full-screen backdrop, no
+   blur/dimming, no focus trap — the rest of the window stays crisp and fully
+   usable. The arrow is a rotated square that shares the bubble fill and sits
+   under it, so the border line stays continuous around the pointer. */
+.confirm-bubble {
+  position: fixed;
+  z-index: 80;
+  background: var(--panel-2);
+  color: var(--ink);
+  border: 1px solid var(--hair-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-pop), var(--shadow-ring);
+  padding: 14px 16px 12px;
+  animation: confirm-bubble-in .16s ease-out;
+}
+@keyframes confirm-bubble-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to   { opacity: 1; transform: none; }
+}
+.confirm-bubble-arrow {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--hair-strong);
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+.confirm-bubble-arrow.top {
+  top: -7px;
+  border-right: 0;
+  border-bottom: 0;
+}
+.confirm-bubble-arrow.bottom {
+  bottom: -7px;
+  border-left: 0;
+  border-top: 0;
+}
+.confirm-bubble-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.confirm-bubble-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.confirm-bubble-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.35;
+}
+.confirm-bubble-close {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  margin: -2px -4px -2px 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.confirm-bubble-close:hover { background: var(--hover); color: var(--ink); }
+.confirm-bubble-desc {
+  margin: 8px 0 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.confirm-bubble-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.confirm-bubble-actions .s-btn { padding: 5px 12px; font-size: 12.5px; }
+.confirm-bubble-actions .s-btn:focus-visible,
+.confirm-bubble-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .player-ico { color: var(--accent); display: inline-flex; flex-shrink: 0; }
 .player-meta {
   display: flex;

@@ -306,11 +306,22 @@ export default function Reader({ onToast }: Props) {
   // below).
   const modalOpen = useUi((s) => s.modalOpen);
   const menuOpen = useUi((s) => s.menuOpen);
+  // True when the bulk mark-all confirmation bubble sits over the reading pane
+  // (no trigger in the list/sidebar to anchor to: shortcut, tray, or focus
+  // mode). The native original-page webview paints above the DOM, so it must
+  // be trimmed below the bubble instead of covering it.
+  const markAllOverPane = useUi(
+    (s) =>
+      s.markAllConfirm != null &&
+      (s.markAllConfirm.anchorSelector == null || s.focusMode),
+  );
   const overlayOpen = modalOpen || menuOpen || aiOpen || tagPick != null;
   // Read the latest value inside the lifecycle effect without making it a
   // dependency — overlays toggle visibility (below), never the webview's life.
   const overlayOpenRef = useRef(overlayOpen);
   overlayOpenRef.current = overlayOpen;
+  const markAllOverPaneRef = useRef(markAllOverPane);
+  markAllOverPaneRef.current = markAllOverPane;
 
   // Webview lifecycle: create on entering web mode (or when the article's URL
   // changes), destroy on leaving. Bounds track the host across resizes even
@@ -321,7 +332,19 @@ export default function Reader({ onToast }: Props) {
 
     const bounds = () => {
       const r = host.getBoundingClientRect();
-      return { x: r.left, y: r.top, width: r.width, height: r.height };
+      // Keep the native page below the floating confirmation bubble when it
+      // borrows the reading pane's top strip.
+      const inset = markAllOverPaneRef.current
+        ? parseFloat(
+            document.documentElement.style.getPropertyValue("--confirm-bubble-space"),
+          ) || 0
+        : 0;
+      return {
+        x: r.left,
+        y: r.top + inset,
+        width: r.width,
+        height: Math.max(0, r.height - inset),
+      };
     };
     let open = false;
     let cancelled = false;
@@ -348,10 +371,18 @@ export default function Reader({ onToast }: Props) {
     const ro = new ResizeObserver(sync);
     ro.observe(host);
     window.addEventListener("resize", sync);
+    // The bubble's height is published after it lays out; re-sync when it
+    // appears, grows (scope name wraps) or disappears.
+    const mo = new MutationObserver(sync);
+    mo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["style"],
+    });
 
     return () => {
       cancelled = true;
       ro.disconnect();
+      mo.disconnect();
       window.removeEventListener("resize", sync);
       api.closePageView().catch(() => {});
     };

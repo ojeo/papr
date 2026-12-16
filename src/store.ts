@@ -5,6 +5,10 @@
 import { create } from "zustand";
 import i18n from "./i18n";
 import * as api from "./api";
+import {
+  parseConfirmMarkAllRead,
+  type MarkAllConfirmRequest,
+} from "./lib/markAllRead";
 import type { ArticleQuery } from "./types";
 
 /** Appearance is two independent axes: a colour `Palette` (the family — warm
@@ -58,7 +62,7 @@ export const READER_FONTS: Record<ReaderFont, { stack: string; adjust: string }>
 export const READER_BOUNDS = {
   size: { min: 14, max: 22 },
   leading: { min: 130, max: 200 },
-  width: { min: 520, max: 840 },
+  width: { min: 520, max: 1200 },
 } as const;
 
 /** Valid ranges for the draggable pane widths — shared by the resize handles,
@@ -90,6 +94,8 @@ export interface Prefs {
   showReadingTime: boolean;
   markReadOnOpen: boolean;
   markReadOnScroll: boolean;
+  /** Ask for a confirmation before bulk marking articles as read. */
+  confirmMarkAllRead: boolean;
   defaultOpenMode: OpenMode;
   startupView: StartupView;
   hideReadOnStartup: boolean;
@@ -179,6 +185,11 @@ interface UiState {
    *  original-page webview that floats above the DOM (issue #74), so the
    *  reader suspends that view while a menu is up. */
   menuOpen: boolean;
+  /** A bulk mark-all-read action waiting for the user's confirmation, together
+   *  with the trigger anchor the non-modal bubble should point at. Kept here
+   *  (not in a component) so every entry point — list header, shortcut, command
+   *  palette, sidebar menus and the tray — shares one bubble. */
+  markAllConfirm: MarkAllConfirmRequest | null;
 
   select: (query: ArticleQuery, label: string) => void;
   openArticle: (id: number | null) => void;
@@ -200,6 +211,8 @@ interface UiState {
   setAiOpen: (v: boolean) => void;
   setModalOpen: (v: boolean) => void;
   setMenuOpen: (v: boolean) => void;
+  requestMarkAllConfirm: (request: MarkAllConfirmRequest) => void;
+  clearMarkAllConfirm: () => void;
 }
 
 const PREF_KEYS: (keyof Prefs)[] = [
@@ -209,6 +222,7 @@ const PREF_KEYS: (keyof Prefs)[] = [
   "showReadingTime",
   "markReadOnOpen",
   "markReadOnScroll",
+  "confirmMarkAllRead",
   "defaultOpenMode",
   "startupView",
   "hideReadOnStartup",
@@ -237,6 +251,15 @@ function mirrorDarkShade(): void {
   api.setSetting("dark_shade", "default").catch(() => {});
 }
 
+/** Mirror the bulk mark-read confirmation preference into the backend
+ *  settings table. The tray's "mark all as read" item lives in Rust and
+ *  cannot read localStorage; it consults this copy to decide between running
+ *  directly (confirmation off) and handing the action to the webview so the
+ *  non-modal confirmation bubble can be shown. */
+function mirrorConfirmMarkAllRead(enabled: boolean): void {
+  api.setSetting("confirm_mark_all_read", enabled ? "1" : "0").catch(() => {});
+}
+
 /** Default `mode` for an install with no persisted `mode` yet: honour an
  *  explicit legacy `theme` choice, else follow the OS (`"system"`). */
 function legacyModeDefault(): Mode {
@@ -262,6 +285,11 @@ function loadPrefs(): Prefs {
     showReadingTime: ls.bool("pref.showReadingTime", true),
     markReadOnOpen: ls.bool("pref.markReadOnOpen", true),
     markReadOnScroll: ls.bool("pref.markReadOnScroll", false),
+    // On by default: a missing or corrupt value must never silently skip the
+    // confirmation for this bulk action.
+    confirmMarkAllRead: parseConfirmMarkAllRead(
+      localStorage.getItem("pref.confirmMarkAllRead"),
+    ),
     // Migrates the pre-0.15 boolean "auto-extract full text" toggle: a user
     // who had it on keeps auto-extraction as their default open mode.
     defaultOpenMode: ls.oneOf<OpenMode>(
@@ -318,6 +346,7 @@ export const useUi = create<UiState>((set, get) => ({
   aiOpen: false,
   modalOpen: false,
   menuOpen: false,
+  markAllConfirm: null,
 
   select: (query, label) => {
     // Remember the selection so the "open on startup: last view" preference
@@ -383,6 +412,9 @@ export const useUi = create<UiState>((set, get) => ({
     for (const k of PREF_KEYS) {
       if (patch[k] !== undefined) ls.set(`pref.${k}`, patch[k] as string | boolean);
     }
+    if (patch.confirmMarkAllRead !== undefined) {
+      mirrorConfirmMarkAllRead(patch.confirmMarkAllRead);
+    }
     set((s) => ({ prefs: { ...s.prefs, ...patch } }));
   },
 
@@ -390,6 +422,8 @@ export const useUi = create<UiState>((set, get) => ({
   setAiOpen: (aiOpen) => set({ aiOpen }),
   setModalOpen: (modalOpen) => set({ modalOpen }),
   setMenuOpen: (menuOpen) => set({ menuOpen }),
+  requestMarkAllConfirm: (markAllConfirm) => set({ markAllConfirm }),
+  clearMarkAllConfirm: () => set({ markAllConfirm: null }),
 }));
 
 // Seed the backend's appearance copy on startup so an existing install — whose
@@ -397,3 +431,4 @@ export const useUi = create<UiState>((set, get) => ({
 // launch background themed correctly from the next launch onward.
 mirrorAppearance(useUi.getState().palette, useUi.getState().mode);
 mirrorDarkShade();
+mirrorConfirmMarkAllRead(useUi.getState().prefs.confirmMarkAllRead);

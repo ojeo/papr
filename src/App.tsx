@@ -10,7 +10,12 @@ import * as api from "./api";
 import { useUi, READER_FONTS, resolveMode, systemPrefersDark } from "./store";
 import type { Palette, ResolvedMode } from "./store";
 import { useArticleActions } from "./hooks/articleActions";
+import { useMarkAllRead } from "./hooks/useMarkAllRead";
 import { readCurrentItems } from "./lib/currentList";
+import {
+  listMarkAllReadRequest,
+  trayMarkAllReadRequest,
+} from "./lib/markAllRead";
 import { checkForUpdates } from "./lib/updater";
 import { useToasts, toast as toastApi, reportError } from "./toast";
 import type { ArticleQuery, ArticleSummary, Feed } from "./types";
@@ -25,6 +30,7 @@ import PromptDialog from "./components/PromptDialog";
 import PlayerBar from "./components/PlayerBar";
 import ResizeHandle from "./components/ResizeHandle";
 import Icon from "./components/Icon";
+import MarkAllConfirmBubble from "./components/MarkAllConfirmBubble";
 import { PANEL_BOUNDS } from "./store";
 
 // The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
@@ -116,8 +122,16 @@ export default function App() {
   // DOM, so it would occlude a dialog opened over the reader (issue #54). The
   // reader watches this flag and tears the view down while a modal is up.
   const setModalOpen = useUi((s) => s.setModalOpen);
+  const markAllConfirm = useUi((s) => s.markAllConfirm);
+  const clearMarkAllConfirm = useUi((s) => s.clearMarkAllConfirm);
   useEffect(() => {
-    setModalOpen(cpOpen || settings.open || addFeed || explore || newFolder);
+    setModalOpen(
+      cpOpen ||
+        settings.open ||
+        addFeed ||
+        explore ||
+        newFolder,
+    );
   }, [cpOpen, settings.open, addFeed, explore, newFolder, setModalOpen]);
 
   // ── apply appearance to the document root ──
@@ -240,6 +254,9 @@ export default function App() {
 
   // Article-action failures route to an error toast, not a silent default one.
   const actions = useArticleActions(toastApi.error);
+  // Bulk mark-read goes through one shared guard: it shows the anchored,
+  // non-modal confirmation bubble when enabled, or applies the change at once.
+  const markAll = useMarkAllRead();
 
   // ── background refresh events from the Rust scheduler ──
   useEffect(() => {
@@ -260,6 +277,24 @@ export default function App() {
       un.then((f) => f());
     };
   }, []);
+
+  // ── "Mark all as read" from the menu-bar tray ──
+  // The tray is native Rust and only forwards the request when the
+  // confirmation preference is on. It lands in the same shared bubble as every
+  // in-app bulk mark-read entry point. The tray item has no DOM trigger of its
+  // own; when the list header button is on screen its selector lets the bubble
+  // still point at the natural control (otherwise it uses the pane fallback).
+  useEffect(() => {
+    const un = listen("tray-mark-all-read", () => {
+      markAll.request(trayMarkAllReadRequest(t), {
+        targetSelector: ".list-meta-btn--mark-all",
+        boundarySelector: ".list",
+      });
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  }, [markAll, t]);
 
   // ── papr://subscribe deep links from the browser extension (F6) ──
   useEffect(() => {
@@ -328,15 +363,16 @@ export default function App() {
       });
   }, [actions, showToast, t]);
 
-  const markAllRead = useCallback(async () => {
-    try {
-      const n = await api.markAllRead(useUi.getState().query);
-      actions.refreshAfterBulk();
-      showToast(n > 0 ? t("app.markedRead", { count: n }) : t("app.nothingToMark"));
-    } catch (e) {
-      reportError(e);
-    }
-  }, [actions, showToast, t]);
+  const markAllRead = useCallback(() => {
+    const st = useUi.getState();
+    // Shortcut ⇧A / command palette: point at the list header's mark-all button
+    // whenever it is visible; in focus mode (list covered) the bubble falls
+    // back to the top-right of the reading pane.
+    markAll.request(listMarkAllReadRequest(st.query, st.queryLabel, t), {
+      targetSelector: ".list-meta-btn--mark-all",
+      boundarySelector: ".list",
+    });
+  }, [markAll, t]);
 
   const openSettings = (section?: string) => setSettings({ open: true, section });
 
@@ -562,6 +598,19 @@ export default function App() {
             </>
           )}
         </div>
+        {/* Non-modal second confirmation for bulk mark-all-read: an anchored
+            bubble pointing at the trigger (no backdrop, blur or focus trap),
+            rendered above the player so it is never clipped by the panes. */}
+        {markAllConfirm && (
+          <MarkAllConfirmBubble
+            request={markAllConfirm}
+            onConfirm={() => {
+              clearMarkAllConfirm();
+              void markAll.run(markAllConfirm);
+            }}
+            onDismiss={clearMarkAllConfirm}
+          />
+        )}
         <PlayerBar />
       </div>
 

@@ -519,6 +519,15 @@ function GeneralSection() {
             onChange={(v) => setPref({ markReadOnScroll: v })}
           />
         </Row>
+        <Row
+          label={t("settings.general.confirmMarkAllRead")}
+          desc={t("settings.general.confirmMarkAllReadDesc")}
+        >
+          <Toggle
+            checked={prefs.confirmMarkAllRead}
+            onChange={(v) => setPref({ confirmMarkAllRead: v })}
+          />
+        </Row>
       </div>
       <div className="settings-group">
         <h3 className="settings-group-title">{t("settings.general.startup")}</h3>

@@ -252,6 +252,8 @@
       "markReadOnOpen": "Mark as read when opening an article",
       "markReadOnScroll": "Mark as read when scrolled to the bottom",
       "markReadOnScrollDesc": "Good for quickly skimming long lists",
+      "confirmMarkAllRead": "Confirm before marking all as read",
+      "confirmMarkAllReadDesc": "Ask for confirmation before a bulk mark-as-read runs",
       "startup": "Startup",
       "launchAtLogin": "Launch at login",
       "launchAtLoginDesc": "Start Papr automatically in the background after login",
@@ -604,6 +606,8 @@
     "freshrssLoginFailed": "Login failed — check the server URL, username and password",
     "freshrssNoToken": "Server did not return an auth token",
     "freshrssNotConnected": "Not connected to a sync server",
+    "syncInvalidResponse": "The sync server returned an unexpected response — local reading state was left unchanged",
+    "syncIncomplete": "The sync server response was incomplete — local reading state was left unchanged",
     "youtubeChannelNotFound": "Couldn't find a YouTube channel id on that page",
     "newsletterMissingFields": "Enter the IMAP host, username and password",
     "newsletterPollTimeout": "The IMAP server didn't respond in time — check the host, port and your network",
@@ -634,5 +638,11 @@
     "upToDate": "You're on the latest version",
     "checking": "Checking…",
     "checkButton": "Check for updates"
+  },
+  "markAllReadConfirm": {
+    "title": "Mark all as read?",
+    "message": "All articles in “{{scope}}” will be marked as read. You can still mark them as unread again later.",
+    "confirm": "Mark all as read",
+    "close": "Dismiss confirmation"
   }
 }

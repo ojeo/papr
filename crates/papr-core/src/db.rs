@@ -17,6 +17,19 @@ use std::sync::LazyLock;
 /// the original the list would otherwise show.
 pub const PREVIEW_SNIPPET_CHARS: usize = 280;
 
+/// Synthetic guid prefix for articles imported from a sync server's item
+/// contents when the raw feed no longer carries them. The raw refresh uses it
+/// in `upsert_article` to keep from re-inserting an imported item as a
+/// duplicate under its original RSS guid.
+pub const REMOTE_IMPORT_GUID_PREFIX: &str = "papr:miniflux:";
+
+/// Deterministic guid for an article imported from one sync account. Scoped
+/// by `account` so identical numeric item ids from two different Miniflux
+/// servers (or reconnect namespaces) can never collide in the same feed.
+fn remote_import_guid(account: &str, remote_id: &str) -> String {
+    format!("{REMOTE_IMPORT_GUID_PREFIX}{account}:{remote_id}")
+}
+
 static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
     Migrations::new(vec![M::up(
         r#"
@@ -305,6 +318,46 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
         // databases remain readable without resetting or discarding data.
         M::up("ALTER TABLE feeds ADD COLUMN custom_favicon INTEGER NOT NULL DEFAULT 0;"),
         M::up("ALTER TABLE feeds ADD COLUMN position INTEGER NOT NULL DEFAULT 0;"),
+        // v22 — stable, server-scoped remote article links. The old global
+        // `articles.remote_id` could mix ids from different servers/providers
+        // and did not survive URL changes. The link table is keyed by the
+        // connected server account (provider + URL + username), so a matching
+        // remote id always resolves to its local article; URL matching is now
+        // only a fallback for articles without a link. The ID-dependent sync
+        // queue lookup joins this table instead. Existing ids are carried over
+        // scoped to the currently configured FreshRSS account when one is
+        // stored: the old code only ever populated `remote_id` from FreshRSS
+        // `stream/contents`, so pending local edits on already-read articles
+        // stay pushable across the upgrade. Miniflux's old fallback response
+        // assigned no ids (and any ids left from a prior FreshRSS link must not
+        // leak into its namespace). The first pull still rebuilds/validates
+        // links for every unread or starred item. The account expression must
+        // match `sync_account_key`: provider|trimmed-url-without-slash|user.
+        M::up(
+            r#"
+            CREATE TABLE sync_remote_links (
+                article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                account    TEXT NOT NULL,
+                remote_id  TEXT NOT NULL,
+                PRIMARY KEY (account, remote_id),
+                UNIQUE (account, article_id)
+            );
+            INSERT OR IGNORE INTO sync_remote_links(article_id, account, remote_id)
+            SELECT a.id,
+                   'freshrss|'
+                   || RTRIM(TRIM(COALESCE((SELECT value FROM settings WHERE key = 'freshrss_url'), '')), '/')
+                   || '|'
+                   || TRIM(COALESCE((SELECT value FROM settings WHERE key = 'freshrss_user'), '')),
+                   TRIM(a.remote_id)
+            FROM articles a
+            WHERE a.remote_id IS NOT NULL
+              AND TRIM(a.remote_id) <> ''
+              AND TRIM(COALESCE((SELECT value FROM settings WHERE key = 'freshrss_url'), '')) <> ''
+              AND TRIM(COALESCE((SELECT value FROM settings WHERE key = 'freshrss_user'), '')) <> ''
+              AND TRIM(COALESCE((SELECT value FROM settings WHERE key = 'freshrss_provider'), '')) <> 'miniflux';
+            ALTER TABLE articles DROP COLUMN remote_id;
+            "#,
+        ),
     ])
 });
 
@@ -1090,6 +1143,36 @@ pub fn upsert_article(
             if exists {
                 return Ok(false);
             }
+        }
+    }
+    // A sync import inserts historical / not-yet-fetched server items under a
+    // synthetic `papr:miniflux:<id>` guid so unread and starred history is
+    // available immediately on connect. When the raw feed later catches up
+    // with the same entry (same feed + URL), keep the already-linked row
+    // instead of adding a second copy under its RSS guid.
+    if let Some(url) = a.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        let imported: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM articles
+                  WHERE feed_id = ?1 AND trim(url) = ?2
+                    AND guid LIKE ?3
+                  ORDER BY id LIMIT 1",
+                params![feed_id, url, format!("{REMOTE_IMPORT_GUID_PREFIX}%")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(imported_id) = imported {
+            // The raw feed caught up with a server-imported article. Adopt
+            // its real guid so later refreshes dedup on the natural key (and
+            // retention tombstones record the guid the feed will re-send).
+            // Keep the imported row's state and remote link; if another row
+            // already owns that guid the existing dedup handles it below.
+            let _ = conn.execute(
+                "UPDATE articles SET guid = ?2 WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM articles WHERE feed_id = ?3 AND guid = ?2 AND id <> ?1)",
+                params![imported_id, a.guid, feed_id],
+            );
+            return Ok(false);
         }
     }
     // A previously retention-purged article (same feed + guid) must not be
@@ -2351,24 +2434,47 @@ pub fn article_id_by_url(conn: &Connection, url: &str) -> AppResult<Option<i64>>
         .optional()?)
 }
 
-pub fn set_remote_id(conn: &Connection, article_id: i64, remote_id: &str) -> AppResult<()> {
-    conn.execute(
-        "UPDATE articles SET remote_id = ?2 WHERE id = ?1",
-        params![article_id, remote_id],
-    )?;
-    Ok(())
+/// Details fetched from Miniflux's `stream/items/contents`. Used to import a
+/// server-side article (notably a historical starred one) that is absent from
+/// the local library because the raw feed no longer carries it.
+#[derive(Clone)]
+pub struct RemoteArticleDetails {
+    pub title: String,
+    pub author: Option<String>,
+    pub summary: Option<String>,
+    pub content_html: Option<String>,
+    pub body_text: String,
+    pub image_url: Option<String>,
+    pub published_at: Option<String>,
+    pub enclosures: Vec<Enclosure>,
 }
 
-/// Apply remote read/starred state to a local article.
-pub fn set_sync_state(
-    conn: &Connection,
-    article_id: i64,
-    read: bool,
-    starred: bool,
-) -> AppResult<()> {
+/// One remote article in a server's unread or starred set. `url` and
+/// `details` are always present for Miniflux; FreshRSS supplies only id + URL.
+#[derive(Clone)]
+pub struct RemoteSyncItem {
+    pub id: String,
+    pub url: Option<String>,
+    pub feed_id: Option<i64>,
+    pub details: Option<RemoteArticleDetails>,
+}
+
+/// Stable identity for one connected sync account. Remote item ids are only
+/// unique within the account/provider that issued them.
+pub fn sync_account_key(provider: &str, url: &str, user: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        provider.trim(),
+        url.trim().trim_end_matches('/'),
+        user.trim()
+    )
+}
+
+/// Drop every remote-id link belonging to an account (disconnect / switch).
+pub fn clear_remote_links(conn: &Connection, account: &str) -> AppResult<()> {
     conn.execute(
-        "UPDATE articles SET is_read = ?2, is_starred = ?3 WHERE id = ?1",
-        params![article_id, read, starred],
+        "DELETE FROM sync_remote_links WHERE account = ?1",
+        params![account],
     )?;
     Ok(())
 }
@@ -2389,60 +2495,255 @@ pub fn feed_ids_by_urls(
     Ok(ids)
 }
 
-/// Reconcile local read/starred state against the server's authoritative unread
-/// + starred URL sets, for every article under one of `feed_ids`. An article is
-/// marked read unless its URL is in `unread_urls`, and starred iff its URL is in
-/// `starred_urls` — so the server's read state wins even for the long tail of
-/// items a pull of only the recent unread set never enumerates (issue #96).
+/// Reconcile local read/starred state against complete remote unread/starred
+/// sets, and import missing remote articles that carry content details (the
+/// Miniflux adapter). Everything runs in one transaction:
 ///
-/// Articles carrying an un-pushed local edit (in `sync_queue`) are skipped, so a
-/// pull never clobbers a change still waiting to be sent. Only rows whose state
-/// actually changes are written. Returns the number of articles changed.
-pub fn reconcile_sync_state(
+/// 1. Resolve each remote item to a local article — first by its stable
+///    server-scoped remote-id link, then by URL inside a server-known feed.
+/// 2. Import a Miniflux item with no local match when its origin feed maps to a
+///    known local feed, storing its link, content, FTS row and enclosures.
+/// 3. Sweep every article in `feed_ids`: read unless its resolved id is in the
+///    unread set, starred iff its resolved id is in the starred set.
+///
+/// Pending local edits (`sync_queue`) keep their local state until pushed, but
+/// still receive their remote-id link so the next sync can push them. Returns
+/// `(changed, imported)`.
+pub fn apply_remote_sync_state(
     conn: &Connection,
     feed_ids: &[i64],
-    unread_urls: &std::collections::HashSet<String>,
-    starred_urls: &std::collections::HashSet<String>,
-) -> AppResult<usize> {
-    let pending: std::collections::HashSet<i64> =
-        pending_sync_article_ids(conn)?.into_iter().collect();
+    account: &str,
+    unread: &[RemoteSyncItem],
+    starred: &[RemoteSyncItem],
+) -> AppResult<(usize, usize)> {
+    use std::collections::{HashMap, HashSet};
+
+    let feed_set: HashSet<i64> = feed_ids.iter().copied().collect();
+    if feed_set.is_empty() {
+        return Ok((0, 0));
+    }
+    let pending: HashSet<i64> = pending_sync_article_ids(conn)?.into_iter().collect();
     let tx = conn.unchecked_transaction()?;
-    let mut changed: Vec<(i64, bool, bool)> = Vec::new();
+
+    // Current account links and all server-feed articles (id, feed, url, state).
+    let mut links: HashMap<String, i64> = HashMap::new();
+    let mut article_account_link: HashMap<i64, String> = HashMap::new();
     {
-        let mut sel = tx.prepare(
-            "SELECT id, url, is_read, is_starred FROM articles
-             WHERE feed_id = ?1 AND url IS NOT NULL",
+        let mut stmt = tx.prepare(
+            "SELECT remote_id, article_id FROM sync_remote_links WHERE account = ?1",
         )?;
-        for &fid in feed_ids {
-            let rows = sel.query_map(params![fid], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, bool>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (id, url, cur_read, cur_starred) = row?;
-                if pending.contains(&id) {
-                    continue;
-                }
-                let read = !unread_urls.contains(&url);
-                let starred = starred_urls.contains(&url);
-                if read != cur_read || starred != cur_starred {
-                    changed.push((id, read, starred));
-                }
+        let rows = stmt.query_map(params![account], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (rid, aid) = row?;
+            links.insert(rid.clone(), aid);
+            article_account_link.insert(aid, rid);
+        }
+    }
+    let mut rows: Vec<(i64, i64, Option<String>, bool, bool)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, feed_id, url, is_read, is_starred FROM articles",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
+            ))
+        })?;
+        for row in mapped {
+            let row = row?;
+            if feed_set.contains(&row.1) {
+                rows.push(row);
             }
         }
     }
-    for (id, read, starred) in &changed {
+    let mut by_url: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if let Some(url) = row.2.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            by_url.entry(url.to_string()).or_default().push(idx);
+        }
+    }
+
+    // Merge both sets by remote id, remembering membership in each.
+    #[derive(Clone, Copy)]
+    struct PendingRemote<'a> {
+        item: &'a RemoteSyncItem,
+        unread: bool,
+        starred: bool,
+    }
+    let mut unique: Vec<PendingRemote<'_>> = Vec::new();
+    let mut index_by_id: HashMap<&str, usize> = HashMap::new();
+    for (items, is_unread) in [(unread, true), (starred, false)] {
+        for item in items {
+            if let Some(&i) = index_by_id.get(item.id.as_str()) {
+                if is_unread {
+                    unique[i].unread = true;
+                } else {
+                    unique[i].starred = true;
+                }
+            } else {
+                index_by_id.insert(item.id.as_str(), unique.len());
+                unique.push(PendingRemote {
+                    item,
+                    unread: is_unread,
+                    starred: !is_unread,
+                });
+            }
+        }
+    }
+
+    let mut unread_ids: HashSet<i64> = HashSet::new();
+    let mut starred_ids: HashSet<i64> = HashSet::new();
+    let mut new_links: Vec<(i64, String)> = Vec::new();
+    let mut imported = 0usize;
+
+    for remote in &unique {
+        let item = remote.item;
+        let url = item.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+        let mut matched: Option<i64> = links.get(&item.id).copied();
+        if matched.is_none() {
+            if let Some(url) = url {
+                if let Some(candidates) = by_url.get(url) {
+                    // Prefer the origin feed, then the oldest row. Skip a row
+                    // already linked to a *different* remote item on this
+                    // account so duplicate URLs in one feed still get distinct
+                    // links instead of colliding on the same local article.
+                    let chosen = candidates
+                        .iter()
+                        .copied()
+                        .filter(|&i| match article_account_link.get(&rows[i].0) {
+                            None => true,
+                            Some(rid) => rid == &item.id,
+                        })
+                        .min_by_key(|&i| {
+                            let (aid, feed, _, _, _) = &rows[i];
+                            (item.feed_id.is_some_and(|f| f != *feed), *aid)
+                        });
+                    if let Some(i) = chosen {
+                        let aid = rows[i].0;
+                        matched = Some(aid);
+                        links.insert(item.id.clone(), aid);
+                        if !article_account_link.contains_key(&aid) {
+                            new_links.push((aid, item.id.clone()));
+                            article_account_link.insert(aid, item.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if matched.is_none() {
+            if let Some(details) = item.details.as_ref() {
+                if let Some(feed_id) = item.feed_id.filter(|f| feed_set.contains(f)) {
+                    let Some(url) = url else {
+                        continue;
+                    };
+                    let guid = remote_import_guid(account, &item.id);
+                    let read = !remote.unread;
+                    let starred = remote.starred;
+                    let n = tx.execute(
+                        "INSERT INTO articles
+                            (feed_id, guid, url, title, author, summary, content_html,
+                             body_text, image_url, published_at, is_read, is_starred)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                         ON CONFLICT(feed_id, guid) DO NOTHING",
+                        params![
+                            feed_id,
+                            guid,
+                            url,
+                            details.title,
+                            details.author,
+                            details.summary,
+                            details.content_html,
+                            details.body_text,
+                            details.image_url,
+                            details.published_at,
+                            read,
+                            starred
+                        ],
+                    )?;
+                    if n > 0 {
+                        let aid = tx.last_insert_rowid();
+                        tx.execute(
+                            "INSERT INTO articles_fts(rowid, title, body) VALUES (?1, ?2, ?3)",
+                            params![aid, details.title, details.body_text],
+                        )?;
+                        for e in &details.enclosures {
+                            tx.execute(
+                                "INSERT INTO enclosures(article_id, url, mime_type, length)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![aid, e.url, e.mime_type, e.length],
+                            )?;
+                        }
+                        new_links.push((aid, item.id.clone()));
+                        links.insert(item.id.clone(), aid);
+                        imported += 1;
+                        matched = Some(aid);
+                    } else {
+                        // The deterministic guid already exists (e.g. a
+                        // previous import whose link was cleared on account
+                        // switch). Recover it and continue with normal linking.
+                        let existing: Option<i64> = tx
+                            .query_row(
+                                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                                params![feed_id, remote_import_guid(account, &item.id)],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if let Some(aid) = existing {
+                            matched = Some(aid);
+                            links.insert(item.id.clone(), aid);
+                            if !article_account_link.contains_key(&aid) {
+                                new_links.push((aid, item.id.clone()));
+                                article_account_link.insert(aid, item.id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(aid) = matched {
+            if remote.unread {
+                unread_ids.insert(aid);
+            }
+            if remote.starred {
+                starred_ids.insert(aid);
+            }
+        }
+    }
+
+    for (aid, rid) in new_links {
         tx.execute(
-            "UPDATE articles SET is_read = ?2, is_starred = ?3 WHERE id = ?1",
-            params![id, read, starred],
+            "INSERT OR IGNORE INTO sync_remote_links(article_id, account, remote_id)
+             VALUES (?1, ?2, ?3)",
+            params![aid, account, rid],
         )?;
     }
+
+    let mut changed = 0usize;
+    for &(id, _, ref url, cur_read, cur_starred) in &rows {
+        // URL-less legacy rows cannot be matched by URL, but an explicit
+        // account-scoped remote link still identifies the article. Leave
+        // unlinked URL-less rows untouched rather than guess.
+        if pending.contains(&id) || (url.is_none() && !article_account_link.contains_key(&id)) {
+            continue;
+        }
+        let read = !unread_ids.contains(&id);
+        let starred = starred_ids.contains(&id);
+        if read != cur_read || starred != cur_starred {
+            tx.execute(
+                "UPDATE articles SET is_read = ?2, is_starred = ?3 WHERE id = ?1",
+                params![id, read, starred],
+            )?;
+            changed += 1;
+        }
+    }
     tx.commit()?;
-    Ok(changed.len())
+    Ok((changed, imported))
 }
 
 /// Queue a local read/starred change to push on the next sync.
@@ -2482,14 +2783,14 @@ pub struct SyncEntry {
 /// id are returned and removed; the rest wait for a pull to assign one. The
 /// caller MUST re-queue any entry whose push fails (see `requeue_sync`) so a
 /// network blip never silently drops a local change.
-pub fn take_sync_queue(conn: &Connection) -> AppResult<Vec<SyncEntry>> {
+pub fn take_sync_queue(conn: &Connection, account: &str) -> AppResult<Vec<SyncEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT q.article_id, a.remote_id, q.field, q.value
-         FROM sync_queue q JOIN articles a ON a.id = q.article_id
-         WHERE a.remote_id IS NOT NULL",
+        "SELECT q.article_id, l.remote_id, q.field, q.value
+         FROM sync_queue q
+         JOIN sync_remote_links l ON l.article_id = q.article_id AND l.account = ?1",
     )?;
     let rows: Vec<SyncEntry> = stmt
-        .query_map([], |r| {
+        .query_map(params![account], |r| {
             Ok(SyncEntry {
                 article_id: r.get(0)?,
                 remote_id: r.get(1)?,
@@ -2501,8 +2802,8 @@ pub fn take_sync_queue(conn: &Connection) -> AppResult<Vec<SyncEntry>> {
     drop(stmt);
     conn.execute(
         "DELETE FROM sync_queue WHERE article_id IN
-            (SELECT id FROM articles WHERE remote_id IS NOT NULL)",
-        [],
+            (SELECT article_id FROM sync_remote_links WHERE account = ?1)",
+        params![account],
     )?;
     Ok(rows)
 }
@@ -2524,7 +2825,7 @@ mod tests {
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22] {
+        for version in [0, 19, 20, 21] {
             let path = std::env::temp_dir().join(format!("papr-migrations-{}-{}-{}.db",
                 std::process::id(), version,
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -2536,22 +2837,17 @@ mod tests {
             }
             if version >= 20 { conn.execute("UPDATE feeds SET custom_favicon=1", []).unwrap(); }
             if version >= 21 { conn.execute("UPDATE feeds SET position=42", []).unwrap(); }
-            if version == 22 { conn.pragma_update(None, "user_version", 22).unwrap(); }
             drop(conn);
             let result = open(&path);
-            if version == 22 {
-                assert!(result.is_err());
-                let conn = Connection::open(&path).unwrap();
-                assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 22);
-            } else {
-                let conn = result.unwrap();
-                assert_eq!(conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 21);
-                if version > 0 {
-                    let values: (String,i64,i64) = conn.query_row("SELECT title,custom_favicon,position FROM feeds WHERE id=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-                    assert_eq!(values, ("Preserved".into(), i64::from(version>=20), if version>=21 {42} else {0}));
-                    assert_eq!(conn.query_row("SELECT is_starred FROM articles WHERE guid='one'", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
-                }
+            let conn = result.unwrap();
+            let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+            assert_eq!(current, 22, "version {version} must reach the link-table schema");
+            if version > 0 {
+                let values: (String,i64,i64) = conn.query_row("SELECT title,custom_favicon,position FROM feeds WHERE id=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+                assert_eq!(values, ("Preserved".into(), i64::from(version>=20), if version>=21 {42} else {0}));
+                assert_eq!(conn.query_row("SELECT is_starred FROM articles WHERE guid='one'", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
             }
+            drop(conn);
             std::fs::remove_file(path).unwrap();
         }
     }
@@ -3492,16 +3788,19 @@ mod tests {
 
     #[test]
     fn mark_all_read_queues_articles_without_a_remote_id() {
-        // Freshly fetched articles carry no `remote_id` until a sync pull
-        // matches them by URL. A bulk "mark all read" run right after a
-        // refresh must still queue those changes so they reach the sync
-        // server once the id is assigned — not silently drop them.
+        // Freshly fetched articles carry no remote link until a sync pull
+        // matches them by URL / item id. A bulk "mark all read" run right
+        // after a refresh must still queue those changes so they reach the
+        // sync server once the link is assigned — not silently drop them.
         let (conn, aid) = test_db();
         assert_eq!(
-            conn.query_row("SELECT remote_id FROM articles WHERE id = ?1", [aid], |r| r
-                .get::<_, Option<String>>(0))
+            conn.query_row(
+                "SELECT count(*) FROM sync_remote_links WHERE article_id = ?1",
+                [aid],
+                |r| r.get::<_, i64>(0),
+            )
                 .unwrap(),
-            None,
+            0,
             "fixture article should start without a remote id"
         );
 
@@ -3531,6 +3830,15 @@ mod tests {
 
     // ── sync state reconciliation (issue #96) ────────────────────────
 
+    fn remote(id: &str, url: &str) -> RemoteSyncItem {
+        RemoteSyncItem {
+            id: id.into(),
+            url: Some(url.into()),
+            feed_id: None,
+            details: None,
+        }
+    }
+
     #[test]
     fn reconcile_marks_tail_read_and_scopes_to_server_feeds() {
         let (conn, _aid) = test_db();
@@ -3555,13 +3863,13 @@ mod tests {
         seed(&conn, local, "b1", "Local one");
 
         // Server: only a2 is unread, a3 is starred.
-        let unread: std::collections::HashSet<String> =
-            ["https://example.com/a2".to_string()].into_iter().collect();
-        let starred: std::collections::HashSet<String> =
-            ["https://example.com/a3".to_string()].into_iter().collect();
+        let unread = vec![remote("202", "https://example.com/a2")];
+        let starred = vec![remote("303", "https://example.com/a3")];
 
-        let changed = reconcile_sync_state(&conn, &[feed_id], &unread, &starred).unwrap();
+        let (changed, imported) =
+            apply_remote_sync_state(&conn, &[feed_id], "miniflux|s|u", &unread, &starred).unwrap();
         assert_eq!(changed, 2, "a1 -> read and a3 -> read+starred; a2 unchanged");
+        assert_eq!(imported, 0, "both remote items already exist locally");
 
         let read = |g: &str| -> bool {
             conn.query_row("SELECT is_read FROM articles WHERE guid = ?1", [g], |r| r.get(0))
@@ -3587,15 +3895,165 @@ mod tests {
             .unwrap();
         // User marked a1 unread locally; the change hasn't been pushed yet.
         enqueue_sync(&conn, aid, "read", false).unwrap();
+        let account = "miniflux|https://rss.example|alice";
+        // Simulate the link assigned by an earlier pull.
+        conn.execute(
+            "INSERT INTO sync_remote_links(article_id, account, remote_id) VALUES (?1, ?2, '101')",
+            params![aid, account],
+        )
+        .unwrap();
         // Server considers a1 read (empty unread set) — but the pending local
         // edit must win, so nothing changes.
-        let empty = std::collections::HashSet::new();
-        let changed = reconcile_sync_state(&conn, &[feed_id], &empty, &empty).unwrap();
+        let (changed, imported) =
+            apply_remote_sync_state(&conn, &[feed_id], account, &[], &[]).unwrap();
         assert_eq!(changed, 0, "pending article is skipped");
+        assert_eq!(imported, 0);
         let read: bool = conn
             .query_row("SELECT is_read FROM articles WHERE id = ?1", [aid], |r| r.get(0))
             .unwrap();
         assert!(!read, "a1 keeps its local (unread) state");
+    }
+
+    #[test]
+    fn reconcile_matches_by_remote_id_even_when_url_changes() {
+        let (conn, aid) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let account = "miniflux|https://rss.example|alice";
+        conn.execute(
+            "INSERT INTO sync_remote_links(article_id, account, remote_id) VALUES (?1, ?2, '101')",
+            params![aid, account],
+        )
+        .unwrap();
+        // Server now reports the item at a rewritten URL, still unread and now
+        // starred. The old implementation matched only by URL and would have
+        // marked a1 read and unstarred here.
+        let unread = vec![remote("101", "https://rewritten.example/g1")];
+        let starred = vec![remote("101", "https://rewritten.example/g1")];
+        let (changed, _) =
+            apply_remote_sync_state(&conn, &[feed_id], account, &unread, &starred).unwrap();
+        assert_eq!(changed, 1, "only the star flag flips; read state stays unread");
+        let (is_read, is_starred): (bool, bool) = conn
+            .query_row(
+                "SELECT is_read, is_starred FROM articles WHERE id = ?1",
+                [aid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!is_read, "the remote id link keeps the item matched after URL rewrite");
+        assert!(is_starred);
+    }
+
+    #[test]
+    fn reconcile_restores_purged_historical_link_and_recovers_on_url_change() {
+        // After an account switch clears links, the next pull reassigns ids by
+        // URL and the pending queue entry can then push.
+        let (conn, aid) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let account = "miniflux|https://rss.example|alice";
+        enqueue_sync(&conn, aid, "read", false).unwrap();
+        assert!(take_sync_queue(&conn, account).unwrap().is_empty());
+        // The fixture's URL is https://example.com/a1; URL matching assigns the
+        // id to the pending article without overwriting its local edit.
+        let unread = vec![remote("101", "https://example.com/a1")];
+        let (changed, _) =
+            apply_remote_sync_state(&conn, &[feed_id], account, &unread, &[]).unwrap();
+        assert_eq!(changed, 0, "pending local edit is not overwritten");
+        let queued = take_sync_queue(&conn, account).unwrap();
+        assert_eq!(queued.len(), 1, "the now-linked pending edit becomes pushable");
+        assert_eq!(queued[0].remote_id, "101");
+        assert_eq!(queued[0].field, "read");
+        assert!(!queued[0].value);
+    }
+
+    #[test]
+    fn reconcile_imports_historical_starred_item_absent_from_local_and_feed() {
+        let (conn, _aid) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let account = "miniflux|https://rss.example|alice";
+        let old_remote = RemoteSyncItem {
+            id: "9001".into(),
+            url: Some("https://old.example/archive-post".into()),
+            feed_id: Some(feed_id),
+            details: Some(RemoteArticleDetails {
+                title: "Old Favorite".into(),
+                author: Some("Ada".into()),
+                summary: None,
+                content_html: Some("<p>Archive body</p>".into()),
+                body_text: "Archive body".into(),
+                image_url: None,
+                published_at: None,
+                enclosures: vec![],
+            }),
+        };
+        let (changed, imported) = apply_remote_sync_state(
+            &conn,
+            &[feed_id],
+            account,
+            &[],
+            std::slice::from_ref(&old_remote),
+        )
+        .unwrap();
+        assert_eq!(changed, 1, "the fixture article is absent from remote unread, so it becomes read");
+        assert!(imported == 1, "the missing historical starred article is imported");
+        let (is_read, is_starred, title): (bool, bool, String) = conn
+            .query_row(
+                "SELECT is_read, is_starred, title FROM articles WHERE url = ?1",
+                ["https://old.example/archive-post"],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(is_read && is_starred, "historical starred entries are read and starred");
+        assert_eq!(title, "Old Favorite");
+        // Second sync is idempotent and keeps the link.
+        let (changed_again, imported_again) = apply_remote_sync_state(
+            &conn,
+            &[feed_id],
+            account,
+            &[],
+            std::slice::from_ref(&old_remote),
+        )
+        .unwrap();
+        assert_eq!((changed_again, imported_again), (0, 0));
+        let aid: i64 = conn
+            .query_row(
+                "SELECT article_id FROM sync_remote_links WHERE account = ?1 AND remote_id = '9001'",
+                params![account],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // A later raw refresh of the same feed+URL must not duplicate it.
+        let dup = NewArticle {
+            guid: "rss-guid-9001".into(),
+            url: Some("https://old.example/archive-post".into()),
+            title: "Old Favorite".into(),
+            author: None,
+            summary: None,
+            content_html: None,
+            body_text: "body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: vec![],
+        };
+        assert!(!upsert_article(&conn, feed_id, &dup, false, &[]).unwrap());
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM articles WHERE url = 'https://old.example/archive-post'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "raw refresh must not duplicate the imported row");
+        conn.execute("DELETE FROM feeds WHERE id = ?1", [feed_id]).unwrap();
+        let links: i64 = conn
+            .query_row("SELECT count(*) FROM sync_remote_links WHERE article_id = ?1", [aid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(links, 0, "links cascade-delete with the article");
     }
 
     // ── retention cleanup ────────────────────────────────────────────

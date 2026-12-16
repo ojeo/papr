@@ -6,7 +6,9 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
 import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
+import { useMarkAllRead } from "../hooks/useMarkAllRead";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
+import { listMarkAllReadRequest } from "../lib/markAllRead";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { relTime } from "../lib/feedMeta";
 import { isMac, modCombo } from "../lib/platform";
@@ -32,6 +34,14 @@ export default function ArticleList({ onToast }: Props) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions(toast.error);
+  const markAllRead = useMarkAllRead();
+  // Trigger for the anchored confirmation bubble (the header's mark-all button).
+  const markAllBtnRef = useRef<HTMLButtonElement>(null);
+  // Highlight the button only while the bubble is pointing at THIS button.
+  const markAllPending = useUi(
+    (s) => s.markAllConfirm?.anchorSelector === ".list-meta-btn--mark-all",
+  );
+  const clearMarkAllConfirm = useUi((s) => s.clearMarkAllConfirm);
   const query = useUi((s) => s.query);
   const queryLabel = useUi((s) => s.queryLabel);
   const unreadOnly = useUi((s) => s.unreadOnly);
@@ -309,18 +319,21 @@ export default function ArticleList({ onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
 
-  const markAll = async () => {
-    try {
-      const n = await api.markAllRead(query);
-      actions.refreshAfterBulk();
-      onToast(
-        n > 0
-          ? t("articleList.markedReadToast", { count: n })
-          : t("articleList.nothingToMark"),
-      );
-    } catch (e) {
-      reportError(e);
+  // Goes through the shared guard: anchors the non-modal confirmation bubble
+  // to this button when the preference is enabled, otherwise marks the current
+  // list read immediately. Clicking the button again while its own bubble is
+  // open cancels the pending confirmation (toggle).
+  const markAll = () => {
+    if (useUi.getState().markAllConfirm?.anchorSelector === ".list-meta-btn--mark-all") {
+      clearMarkAllConfirm();
+      return;
     }
+    markAllRead.request(listMarkAllReadRequest(query, queryLabel, t), {
+      target: markAllBtnRef.current,
+      targetSelector: ".list-meta-btn--mark-all",
+      boundary: markAllBtnRef.current?.closest(".list") ?? null,
+      boundarySelector: ".list",
+    });
   };
 
   const onHover = (a: ArticleSummary, e: React.MouseEvent) => {
@@ -514,8 +527,10 @@ export default function ArticleList({ onToast }: Props) {
           </button>
           <div style={{ flex: 1 }} />
           <button
-            className="list-meta-btn"
+            ref={markAllBtnRef}
+            className={`list-meta-btn list-meta-btn--mark-all ${markAllPending ? "confirming" : ""}`}
             onClick={markAll}
+            aria-expanded={markAllPending}
             title={t("articleList.markAllRead")}
           >
             <Icon name="check-all" size={12} />

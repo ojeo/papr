@@ -252,6 +252,8 @@
       "markReadOnOpen": "打开文章时标为已读",
       "markReadOnScroll": "滚动到底部时标为已读",
       "markReadOnScrollDesc": "适合快速浏览长列表",
+      "confirmMarkAllRead": "全部标为已读时二次确认",
+      "confirmMarkAllReadDesc": "批量标为已读前先弹出确认提示，关闭后点击立即执行",
       "startup": "启动",
       "launchAtLogin": "开机自启动",
       "launchAtLoginDesc": "登录系统后自动在后台启动 Papr",
@@ -604,6 +606,8 @@
     "freshrssLoginFailed": "登录失败：请检查服务器地址、用户名与密码",
     "freshrssNoToken": "服务器未返回认证令牌",
     "freshrssNotConnected": "尚未连接同步服务器",
+    "syncInvalidResponse": "同步服务器返回了异常响应，本地阅读状态未做改动",
+    "syncIncomplete": "同步服务器返回的数据不完整，本地阅读状态未做改动",
     "youtubeChannelNotFound": "未能在该页面找到 YouTube 频道 ID",
     "newsletterMissingFields": "请填写 IMAP 主机、用户名和密码",
     "newsletterPollTimeout": "IMAP 服务器未在限定时间内响应——请检查主机、端口和网络连接",
@@ -634,5 +638,11 @@
     "upToDate": "已是最新版本",
     "checking": "检查中…",
     "checkButton": "检查更新"
+  },
+  "markAllReadConfirm": {
+    "title": "全部标为已读？",
+    "message": "将把「{{scope}}」中的文章全部标为已读。之后仍可重新标为未读。",
+    "confirm": "全部标为已读",
+    "close": "关闭确认"
   }
 }
