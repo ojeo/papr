@@ -155,6 +155,22 @@ pub struct ArticleDetail {
     pub enclosures: Vec<Enclosure>,
     /// Tags currently attached to this article.
     pub tags: Vec<Tag>,
+    /// True when this article is managed by the Miniflux REST provider.
+    #[serde(default)]
+    pub content_source: String,
+    /// REST-only: current bound account id (None for local-domain articles).
+    #[serde(default)]
+    pub rest_account_id: Option<String>,
+    /// REST-only: whether the account explicitly opted into automatic
+    /// client-side full-text extraction (default false; never inherited).
+    #[serde(default)]
+    pub rest_auto_extract: bool,
+    /// REST-only: last trusted server observation and pending local intent
+    /// states for read/starred, for conflict/diagnostics UI.
+    #[serde(default)]
+    pub rest_read_state: Option<String>,
+    #[serde(default)]
+    pub rest_starred_state: Option<String>,
 }
 
 /// A user highlight / annotation pinned to a span of an article's rendered

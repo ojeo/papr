@@ -1042,6 +1042,267 @@ function RsshubInstanceGroup() {
   );
 }
 
+/* ── Miniflux REST (native /v1 API) ──────────────────────── */
+function MinifluxRestSection({ onToast }: { onToast: (m: string) => void }) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const actions = useArticleActions();
+  const status = useQuery({ queryKey: ["miniflux-rest-status"], queryFn: api.minifluxRestStatus });
+  const active = status.data?.active ?? null;
+  const diagnostics = useQuery({
+    queryKey: ["miniflux-rest-diagnostics"],
+    queryFn: api.minifluxRestDiagnostics,
+    enabled: !!active,
+  });
+  const [url, setUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [tuning, setTuning] = useState<api.RestSyncSettings | null>(null);
+  useEffect(() => { if (diagnostics.data) setTuning(diagnostics.data.settings); }, [diagnostics.data]);
+  const refresh = async () => {
+    await qc.invalidateQueries({ queryKey: ["miniflux-rest-status"] });
+    await qc.invalidateQueries({ queryKey: ["miniflux-rest-diagnostics"] });
+    actions.refreshAfterBulk();
+  };
+  const fmtUtc = (v?: string | null) => {
+    if (!v) return "—";
+    const d = new Date(v.includes("T") ? v : v.replace(" ", "T") + "Z");
+    return Number.isNaN(d.getTime()) ? v : d.toLocaleString();
+  };
+  const fmtEpoch = (v?: number | null) => (v ? new Date(v * 1000).toLocaleString() : "—");
+  const runCount = (raw: string) => {
+    try { const j = JSON.parse(raw); return t("settings.sync.restRunCounts", { new: j.new_entries ?? 0, state: j.state_observed ?? 0 }); }
+    catch { return raw; }
+  };
+  const refreshSources = async () => {
+    if (!active) return;
+    if (!window.confirm(t("settings.sync.restRefreshSourcesConfirm"))) return;
+    setBusy(true);
+    try {
+      const n = await api.minifluxRestRefreshSources();
+      await refresh();
+      onToast(t("settings.sync.restRefreshSourcesDone", { count: n }));
+    } catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const saveTuning = async () => {
+    if (!tuning) return;
+    setBusy(true);
+    try {
+      await api.setSetting("rest_state_reconcile_interval_min", String(tuning.stateReconcileIntervalMin));
+      await api.setSetting("rest_history_daily_budget", String(tuning.historyDailyBudget));
+      await api.setSetting("rest_history_recheck_interval_min", String(tuning.historyRecheckIntervalMin));
+      await api.setSetting("rest_history_recheck_per_run", String(tuning.historyRecheckPerRun));
+      await refresh();
+      onToast(t("settings.sync.restSettingsSaved"));
+    } catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const resolveConflict = async (articleId: number | null, field: string, decision: "accept_remote" | "retry_local") => {
+    if (articleId == null) return;
+    try {
+      await api.minifluxRestResolveConflict(articleId, field as "read" | "starred", decision);
+      await refresh();
+    } catch (e) { reportError(e); }
+  };
+  const cleanupArchived = async (articleId: number) => {
+    try {
+      await api.minifluxRestCleanupArchivedEntry(articleId);
+      await refresh();
+      onToast(t("settings.sync.restCleanupDone"));
+    } catch (e) { reportError(e); }
+  };
+  const togglePaused = async () => {
+    if (!active) return;
+    setBusy(true);
+    try { await api.minifluxRestSetSyncPaused(active.account_id, !(diagnostics.data?.paused ?? false)); await refresh(); }
+    catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const cancelSync = async () => {
+    if (!active) return;
+    setBusy(true);
+    try { await api.minifluxRestCancelSync(active.account_id); await refresh(); }
+    catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const test = async () => {
+    if (!url.trim() || !token.trim()) return;
+    setBusy(true);
+    try {
+      const r = await api.minifluxRestTest(url, token);
+      onToast(r.supported ? `${r.username} · Miniflux ${r.version}` : t("settings.sync.restUnsupported", { version: r.version || "?" }));
+    } catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const connect = async () => {
+    if (!url.trim() || !token.trim()) return;
+    setBusy(true);
+    try {
+      await api.minifluxRestConnect(url, token);
+      setToken("");
+      await refresh();
+      onToast(t("settings.sync.restConnected"));
+    } catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const sync = async () => {
+    setBusy(true);
+    try { await api.minifluxRestSync(active?.account_id); await refresh(); onToast(t("settings.sync.restSynced")); }
+    catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const reconcile = async () => {
+    setBusy(true);
+    try { await api.minifluxRestReconcile(active?.account_id); await refresh(); onToast(t("settings.sync.restReconciled")); }
+    catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const disconnect = async () => {
+    if (!active) return;
+    setBusy(true);
+    try { await api.minifluxRestDisconnect(active.account_id); await refresh(); onToast(t("settings.sync.disconnected")); }
+    catch (e) { reportError(e); } finally { setBusy(false); }
+  };
+  const toggleAutoExtract = async (enabled: boolean) => {
+    if (!active) return;
+    try { await api.minifluxRestSetAutoExtract(active.account_id, enabled); await refresh(); }
+    catch (e) { reportError(e); }
+  };
+  const setAutoSync = async (enabled: boolean, intervalMin?: number) => {
+    if (!active) return;
+    try { await api.minifluxRestSetAutoSync(active.account_id, enabled, intervalMin); await refresh(); }
+    catch (e) { reportError(e); }
+  };
+  return (
+    <div className="settings-group" data-rest-section>
+      <h3 className="settings-group-title">Miniflux REST API</h3>
+      {active ? (
+        <>
+          <div className="s-service">
+            <div className="logo" style={{ background: "#1F7AEC" }}>M</div>
+            <div className="info">
+              <div className="title">{active.remote_username || "Miniflux"} · {active.capability_version || "?"}</div>
+              <div className="desc">{active.base_url}</div>
+            </div>
+            <span className="status on">{t("settings.sync.statusConnected")}</span>
+          </div>
+          <p className="modal-hint" style={{ marginTop: 10 }}>
+            {active.auth_state === "ok" ? t("settings.sync.restAuthoritativeHint") : active.auth_state}
+            {status.data?.pending_intents ? ` · ${t("settings.sync.restPending", { count: status.data.pending_intents })}` : ""}
+          </p>
+          <p className="modal-hint" style={{ marginTop: 4 }}>
+            {t("settings.sync.restLastSuccess")}: {fmtUtc(active.last_success_at)} · {t("settings.sync.restLastAttempt")}: {fmtEpoch(active.last_sync_attempt_at)} · {t("settings.sync.restNextSync")}: {fmtEpoch(active.next_sync_at)}
+          </p>
+          {diagnostics.data?.paused ? <p className="modal-hint">{t("settings.sync.restPausedHint")}</p> : null}
+          {diagnostics.data?.cancelPending ? <p className="modal-hint">{t("settings.sync.restCancelPendingHint")}</p> : null}
+          <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10, marginTop: 10, fontSize: 13 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <input type="checkbox" checked={!!active.auto_sync} onChange={(e) => void setAutoSync(e.target.checked)} />
+              {t("settings.sync.restAutoSync")}
+            </label>
+            <select
+              className="modal-input"
+              style={{ margin: 0, width: "auto" }}
+              value={active.sync_interval_min}
+              disabled={!active.auto_sync}
+              aria-label={t("settings.sync.restSyncInterval")}
+              onChange={(e) => void setAutoSync(true, Number(e.target.value))}
+            >
+              {[5, 10, 15, 30, 60, 120, 360].map((m) => (
+                <option key={m} value={m}>{t("settings.sync.restEveryMinutes", { count: m })}</option>
+              ))}
+              {![5, 10, 15, 30, 60, 120, 360].includes(active.sync_interval_min) && (
+                <option value={active.sync_interval_min}>{t("settings.sync.restEveryMinutes", { count: active.sync_interval_min })}</option>
+              )}
+            </select>
+          </div>
+          {active.last_sync_error ? (
+            <p className="modal-hint" style={{ marginTop: 6, color: "var(--danger, #c0392b)" }}>{active.last_sync_error}</p>
+          ) : null}
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginTop: 10 }}>
+            <input type="checkbox" checked={!!active.auto_extract} onChange={(e) => void toggleAutoExtract(e.target.checked)} />
+            {t("settings.sync.restAutoExtract")}
+          </label>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+            <button className="s-btn primary" onClick={() => void sync()} disabled={busy}><Icon name="refresh" size={12} /> {busy ? t("settings.sync.syncing") : t("settings.sync.syncNow")}</button>
+            <button className="s-btn" onClick={() => void reconcile()} disabled={busy}>{t("settings.sync.restReconcile")}</button>
+            <button className="s-btn" onClick={() => void refreshSources()} disabled={busy}>{t("settings.sync.restRefreshSources")}</button>
+            <button className="s-btn" onClick={() => void togglePaused()} disabled={busy}>{diagnostics.data?.paused ? t("settings.sync.restResumeSync") : t("settings.sync.restPauseSync")}</button>
+            {diagnostics.data?.paused ? null : (
+              <button className="s-btn" onClick={() => void cancelSync()} disabled={busy || diagnostics.data?.cancelPending}>{t("settings.sync.restCancelSync")}</button>
+            )}
+            <button className="s-btn" onClick={() => void disconnect()} disabled={busy}>{t("settings.sync.disconnect")}</button>
+          </div>
+          <details style={{ marginTop: 12 }}>
+            <summary style={{ cursor: "pointer", fontSize: 13 }}>{t("settings.sync.restDetails")}</summary>
+            <p className="modal-hint" style={{ marginTop: 8 }}>
+              {t("settings.sync.restConflictCount", { count: diagnostics.data?.conflictCount ?? 0 })}
+              {" · "}
+              {t("settings.sync.restArchivedCount", { count: diagnostics.data?.archivedCount ?? 0 })}
+            </p>
+            {(diagnostics.data?.conflicts ?? []).length === 0 ? (
+              <p className="modal-hint">{t("settings.sync.restNoConflicts")}</p>
+            ) : (
+              <div style={{ maxHeight: 160, overflowY: "auto", marginTop: 4 }}>
+                {(diagnostics.data?.conflicts ?? []).map((c, i) => (
+                  <div key={`${c.account_id}:${c.remote_entry_id}:${c.field}:${i}`} style={{ padding: "5px 0", borderTop: "1px solid var(--border, rgba(128,128,128,.2))", fontSize: 12 }}>
+                    <div>{c.articleTitle || `${c.field} #${c.remote_entry_id}`} · {c.field === "read" ? t("settings.sync.restFieldRead") : t("settings.sync.restFieldStarred")} · {c.delivery_state}</div>
+                    <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                      <button className="s-btn" onClick={() => void resolveConflict(c.articleId, c.field, "accept_remote")}>{t("reader.restUseRemote")}</button>
+                      <button className="s-btn" onClick={() => void resolveConflict(c.articleId, c.field, "retry_local")}>{t("reader.restRetryLocal")}</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {(diagnostics.data?.archived ?? []).length > 0 && (
+              <div style={{ maxHeight: 150, overflowY: "auto", marginTop: 8 }}>
+                <div style={{ fontSize: 12, fontWeight: 600 }}>{t("settings.sync.restArchived")}</div>
+                {(diagnostics.data?.archived ?? []).map((a) => (
+                  <div key={a.articleId} style={{ display: "flex", alignItems: "center", gap: 8, padding: "4px 0", fontSize: 12 }}>
+                    <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{a.title} · {a.feedTitle}</span>
+                    <button className="s-btn" onClick={() => void cleanupArchived(a.articleId)}>{t("settings.sync.restCleanupArchived")}</button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {(diagnostics.data?.recentRuns ?? []).length > 0 && (
+              <div style={{ marginTop: 8, fontSize: 12 }}>
+                <div style={{ fontWeight: 600 }}>{t("settings.sync.restRecentRuns")}</div>
+                {(diagnostics.data?.recentRuns ?? []).slice(0, 5).map((r) => (
+                  <div key={r.runId} title={r.safeError ?? ""}>
+                    {r.kind} · {r.state} · {fmtUtc(r.startedAt)} {r.state === "succeeded" ? `· ${runCount(r.countsJson)}` : ""}
+                    {r.safeError ? ` · ${r.safeError}` : ""}
+                  </div>
+                ))}
+              </div>
+            )}
+            {tuning && (
+              <div style={{ marginTop: 10, fontSize: 12 }}>
+                <div style={{ fontWeight: 600 }}>{t("settings.sync.restScheduleAdvanced")}</div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 90px", gap: 6, alignItems: "center", marginTop: 4 }}>
+                  <label>{t("settings.sync.restStateInterval")}</label>
+                  <input className="modal-input" type="number" min={5} max={1440} value={tuning.stateReconcileIntervalMin} onChange={(e) => setTuning({ ...tuning, stateReconcileIntervalMin: Number(e.target.value) })} />
+                  <label>{t("settings.sync.restHistoryBudget")}</label>
+                  <input className="modal-input" type="number" min={0} max={20000} value={tuning.historyDailyBudget} onChange={(e) => setTuning({ ...tuning, historyDailyBudget: Number(e.target.value) })} />
+                  <label>{t("settings.sync.restHistoryInterval")}</label>
+                  <input className="modal-input" type="number" min={1} max={1440} value={tuning.historyRecheckIntervalMin} onChange={(e) => setTuning({ ...tuning, historyRecheckIntervalMin: Number(e.target.value) })} />
+                  <label>{t("settings.sync.restHistoryPerRun")}</label>
+                  <input className="modal-input" type="number" min={0} max={2000} value={tuning.historyRecheckPerRun} onChange={(e) => setTuning({ ...tuning, historyRecheckPerRun: Number(e.target.value) })} />
+                </div>
+                <button className="s-btn" style={{ marginTop: 6 }} disabled={busy} onClick={() => void saveTuning()}>{t("settings.sync.restSaveSettings")}</button>
+              </div>
+            )}
+          </details>
+        </>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <p className="modal-hint">{t("settings.sync.restConnectHint")}</p>
+          <input className="modal-input" style={{ margin: 0 }} placeholder={t("settings.sync.restServerPlaceholder")} {...NO_AUTOCORRECT} value={url} onChange={(e) => setUrl(e.target.value)} />
+          <input className="modal-input" style={{ margin: 0 }} type="password" placeholder="API Token" {...NO_AUTOCORRECT} value={token} onChange={(e) => setToken(e.target.value)} />
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="s-btn" onClick={() => void test()} disabled={busy || !url.trim() || !token.trim()}>{t("settings.sync.restTest")}</button>
+            <button className="s-btn primary" onClick={() => void connect()} disabled={busy || !url.trim() || !token.trim()}>{busy ? t("settings.sync.connecting") : t("settings.sync.restConnect")}</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ── sync ────────────────────────────────────────────────── */
 function SyncSection({ onToast }: { onToast: (m: string) => void }) {
   const { t } = useTranslation();
@@ -1113,6 +1374,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
 
   return (
     <>
+      <MinifluxRestSection onToast={onToast} />
       <div className="settings-group">
         <h3 className="settings-group-title">{t("settings.sync.greader")}</h3>
         {connected ? (

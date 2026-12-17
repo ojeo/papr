@@ -22,6 +22,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "papr-desktop"
 path = "src/main.rs"
 
+# Production builds must embed the built frontend (`dist`) instead of loading
+# `build.devUrl` (localhost:1430). Tauri enables this via the dependency feature
+# below; tauri-cli passes it for `tauri build`, and direct cargo builds must pass
+# `--features custom-protocol` too.
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

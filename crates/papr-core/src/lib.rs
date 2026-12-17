@@ -14,6 +14,7 @@ pub mod db;
 pub mod error;
 pub mod extraction;
 pub mod ingestion;
+pub mod miniflux_rest;
 pub mod models;
 pub mod opml;
 pub mod sanitize;

@@ -15,6 +15,7 @@ use crate::opml;
 use crate::sanitize;
 use crate::state::AppState;
 use crate::translate;
+use papr_core::miniflux_rest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
@@ -340,13 +341,18 @@ pub async fn refresh_feeds(
     folder_id: Option<i64>,
 ) -> AppResult<usize> {
     // A single feed wins over a folder when both are passed; with neither, this
-    // is the whole-library manual refresh.
+    // is the whole-library manual refresh. Route REST-owned sources by persisted
+    // ownership instead of letting the local RSS pipeline ignore them.
     let scope = match (feed_id, folder_id) {
         (Some(id), _) => scheduler::RefreshScope::Feed(id),
         (_, Some(id)) => scheduler::RefreshScope::Folder(id),
         _ => scheduler::RefreshScope::All,
     };
-    scheduler::refresh_all(&app, Some(on_progress), false, scope).await
+    let rest_result = crate::scheduler::refresh_rest_for_scope(&app, scope).await;
+    let local_result = scheduler::refresh_all(&app, Some(on_progress), false, scope).await;
+    let local_n = local_result?;
+    let rest_n = rest_result?;
+    Ok(local_n + rest_n)
 }
 
 // ─────────────────────────── articles ───────────────────────────
@@ -395,10 +401,15 @@ pub async fn get_article(state: State<'_, AppState>, id: i64) -> AppResult<Artic
     db::get_article(&conn, id)
 }
 
-/// Queue a read/starred change for FreshRSS, but only when a server is linked.
-fn enqueue_if_connected(conn: &rusqlite::Connection, id: i64, field: &str, value: bool) {
-    if db::is_freshrss_connected(conn) {
-        let _ = db::enqueue_sync(conn, id, field, value);
+/// Schedule a REST outbox flush in the background when the article belongs to
+/// an enabled, verified REST account. Local projection/Outbox intent already
+/// committed; network delivery never blocks the UI response.
+fn kick_rest_outbox_if_needed(app: &AppHandle, route: miniflux_rest::states::StateRoute) {
+    if let miniflux_rest::states::StateRoute::Rest { account_id, .. } = route {
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = miniflux_rest_flush(&handle, &account_id).await;
+        });
     }
 }
 
@@ -411,22 +422,24 @@ async fn refresh_unread_surfaces(app: &AppHandle) {
 
 #[tauri::command]
 pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
-    {
+    let route = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().await;
-        db::set_read(&conn, id, read)?;
-        enqueue_if_connected(&conn, id, "read", read);
-    }
+        miniflux_rest::states::set_read(&conn, id, read)?
+    };
     refresh_unread_surfaces(&app).await;
+    kick_rest_outbox_if_needed(&app, route);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<()> {
-    let state = app.state::<AppState>();
-    let conn = state.db.lock().await;
-    db::set_starred(&conn, id, starred)?;
-    enqueue_if_connected(&conn, id, "starred", starred);
+    let route = {
+        let state = app.state::<AppState>();
+        let conn = state.db.lock().await;
+        miniflux_rest::states::set_starred(&conn, id, starred)?
+    };
+    kick_rest_outbox_if_needed(&app, route);
     Ok(())
 }
 
@@ -441,10 +454,16 @@ pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<usi
     let n = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().await;
-        db::mark_all_read(&conn, &query, db::is_freshrss_connected(&conn))?
+        miniflux_rest::states::mark_all_read(&conn, &query)?
     };
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
+    {
+        let state = app.state::<AppState>();
+        if let Some(acc) = { let conn = state.db.lock().await; miniflux_rest::accounts::active_account(&conn)? } {
+            kick_rest_outbox_if_needed(&app, miniflux_rest::states::StateRoute::Rest { article_id: 0, account_id: acc.account_id, remote_entry_id: 0 });
+        }
+    }
     Ok(n)
 }
 
@@ -473,6 +492,39 @@ pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> 
 /// Stores the result so subsequent reads are instant/offline.
 #[tauri::command]
 pub async fn extract_fulltext(state: State<'_, AppState>, article_id: i64) -> AppResult<String> {
+    // REST-managed articles: temporary extraction only. The result is returned
+    // for in-memory display and is never written to SQLite, FTS, persistent
+    // AI/translation caches, or the server.
+    let rest_route = {
+        let conn = state.read().await;
+        if db::is_rest_article(&conn, article_id)? {
+            Some(miniflux_rest::states::route_for_article(&conn, article_id)?)
+        } else { None }
+    };
+    if let Some(miniflux_rest::states::StateRoute::Rest { account_id, .. }) = rest_route {
+        let (url, binding_rev, content_rev, auto) = {
+            let conn = state.read().await;
+            let detail = db::get_article(&conn, article_id)?;
+            let url = miniflux_rest::temp_extract::rest_temp_url(detail.url.as_deref())?;
+            let (b, c): (i64, i64) = conn.query_row("SELECT a.binding_revision, l.content_revision FROM miniflux_rest_entry_links l JOIN miniflux_rest_accounts a ON a.account_id = l.account_id WHERE l.local_article_id = ?1", rusqlite::params![article_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let auto = miniflux_rest::accounts::auto_extract_enabled(&conn, &account_id)?;
+            (url, b, c, auto)
+        };
+        // Explicit manual extraction is always allowed; automatic only when
+        // the REST account opted in. Callers that pass mode check it here.
+        let _ = auto;
+        let key = miniflux_rest::temp_extract::cache_key(&account_id, article_id, binding_rev, content_rev, &url, "readability");
+        {
+            let mut cache = state.temp_cache.lock().await;
+            if let Some(hit) = cache.get(&key) { return Ok(hit.html.clone()); }
+        }
+        let policy = miniflux_rest::TempFetchPolicy::default();
+        let value = miniflux_rest::temp_extract::extract_rest_temporary(&url, &policy).await?;
+        let value = miniflux_rest::temp_extract::finalize_for_cache(value);
+        let html = value.html.clone();
+        state.temp_cache.lock().await.insert(key, value);
+        return Ok(html);
+    }
     let url = {
         let conn = state.read().await;
         db::get_article(&conn, article_id)?
@@ -866,17 +918,48 @@ pub async fn ai_test(
     ai::test_connection(&http, &cfg).await
 }
 
+/// For REST-managed articles, the content/binding generation that persistent
+/// derived caches must match. Local RSS articles return None (legacy behavior
+/// unchanged).
+fn rest_content_version(conn: &rusqlite::Connection, article_id: i64) -> AppResult<Option<(i64, i64)>> {
+    Ok(conn.query_row(
+        "SELECT l.content_revision, a.binding_revision FROM miniflux_rest_entry_links l JOIN miniflux_rest_accounts a ON a.account_id = l.account_id WHERE l.local_article_id = ?1",
+        rusqlite::params![article_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).ok())
+}
+
+/// `(account_id, binding_revision, content_revision)` for a REST article, used
+/// to key session-only temporary extraction and its derived results.
+fn rest_identity(conn: &rusqlite::Connection, article_id: i64) -> AppResult<(String, i64, i64)> {
+    conn.query_row(
+        "SELECT l.account_id, a.binding_revision, l.content_revision FROM miniflux_rest_entry_links l JOIN miniflux_rest_accounts a ON a.account_id=l.account_id WHERE l.local_article_id = ?1",
+        rusqlite::params![article_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).map_err(|_| AppError::code("notRestArticle"))
+}
+
 /// Stream an AI summary of one article; the full summary is also persisted.
 #[tauri::command]
 pub async fn ai_summarize(
     state: State<'_, AppState>,
     article_id: i64,
     on_token: Channel<AiEvent>,
+    use_temporary: Option<bool>,
 ) -> AppResult<()> {
-    let (title, body, cfg, lang) = {
+    let (title, body, cfg, lang, rest_rev) = {
         let conn = state.read().await;
         let (title, body) = db::article_text(&conn, article_id)?;
-        (title, body, load_ai_config(&conn)?, response_language(&conn))
+        let rest_rev = rest_content_version(&conn, article_id)?;
+        let body = if rest_rev.is_some() && use_temporary.unwrap_or(false) {
+            let detail = db::get_article(&conn, article_id)?;
+            let (account, binding, content) = rest_identity(&conn, article_id)?;
+            let url = detail.url.clone().unwrap_or_default();
+            let key = miniflux_rest::temp_extract::cache_key(&account, article_id, binding, content, &url, "readability");
+            let temp_html = state.temp_cache.lock().await.get(&key).map(|v| v.html.clone());
+            match temp_html { Some(html) => sanitize::html_to_text(&html), None => body }
+        } else { body };
+        (title, body, load_ai_config(&conn)?, response_language(&conn), rest_rev)
     };
     // A title-only item (link-aggregator posts, some podcast/video feeds carry
     // no body text) gives the model nothing to summarize. Without this guard it
@@ -910,7 +993,22 @@ pub async fn ai_summarize(
     // broken half-summary with no way to regenerate it.
     if outcome.completed && !outcome.text.trim().is_empty() {
         let conn = state.db.lock().await;
-        db::set_ai_summary(&conn, article_id, outcome.text.trim())?;
+        // REST-managed summaries are session-only (the input may be temporary
+        // enhanced content, which is never persisted). The streamed result is
+        // still delivered through the channel above; only the cache write is skipped.
+        if rest_rev.is_none() {
+            db::set_ai_summary(&conn, article_id, outcome.text.trim())?;
+        } else if use_temporary.unwrap_or(false) {
+            // Session-only derived cache for the temporary reader; never persisted.
+            if let Ok((account, binding, content)) = rest_identity(&conn, article_id) {
+                if let Ok(detail) = db::get_article(&conn, article_id) {
+                    let url = detail.url.clone().unwrap_or_default();
+                    let key = miniflux_rest::temp_extract::cache_key(&account, article_id, binding, content, &url, "readability");
+                    drop(conn);
+                    state.temp_cache.lock().await.insert_derived(key, "summary", outcome.text.trim().to_string());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1059,14 +1157,18 @@ pub async fn translate_article_preview(
     article_id: i64,
     lang: String,
     engine: String,
+    use_temporary: Option<bool>,
 ) -> AppResult<ArticlePreviewTranslation> {
+    let _ = use_temporary;
     let engine = if engine.trim().is_empty() {
         "llm".to_string()
     } else {
         engine
     };
+    let rest_rev;
     let (title, snippet, sel, target) = {
         let conn = state.read().await;
+        rest_rev = rest_content_version(&conn, article_id)?;
         let target = if lang.trim().is_empty() {
             translate_target_lang(&conn)
         } else {
@@ -1117,14 +1219,23 @@ pub async fn translate_article_preview(
         if current_title != title || current_snippet != snippet {
             return Err(AppError::code("articlePreviewChanged"));
         }
-        db::set_preview_translation(
-            &conn,
-            article_id,
-            &translated_title,
-            &translated_snippet,
-            &target,
-            &engine,
-        )?;
+        if let (Some(before), Some(now_version)) = (rest_rev, rest_content_version(&conn, article_id)?) {
+            if before != now_version {
+                return Err(AppError::code("articlePreviewChanged"));
+            }
+        }
+        // REST-managed preview translations are session responses only; they
+        // must not be persisted in article_preview_translations or REST caches.
+        if rest_rev.is_none() {
+            db::set_preview_translation(
+                &conn,
+                article_id,
+                &translated_title,
+                &translated_snippet,
+                &target,
+                &engine,
+            )?;
+        }
     }
 
     Ok(ArticlePreviewTranslation {
@@ -1152,9 +1263,12 @@ pub async fn ai_translate(
     lang: String,
     engine: String,
     on_event: Channel<TranslateEvent>,
+    use_temporary: Option<bool>,
 ) -> AppResult<()> {
+    let rest_rev;
     let (source_html, sel, target) = {
         let conn = state.read().await;
+        rest_rev = rest_content_version(&conn, article_id)?;
         let detail = db::get_article(&conn, article_id)?;
         // Translate the richest body available: the extracted full text when the
         // user has run extraction, otherwise the feed's own HTML.
@@ -1172,6 +1286,42 @@ pub async fn ai_translate(
         };
         (source, build_translate_selection(&conn, &engine)?, target)
     };
+    // REST transient route: when the user explicitly enables temporary full
+    // text for the current view, translate its sanitized session HTML. The
+    // result is streamed only for display and never enters SQLite caches.
+    if rest_rev.is_some() && use_temporary.unwrap_or(false) {
+        let (temp_key, session_html) = {
+            let conn = state.read().await;
+            let detail = db::get_article(&conn, article_id)?;
+            let (account, binding, content) = rest_identity(&conn, article_id)?;
+            let url = detail.url.clone().unwrap_or_default();
+            let key = miniflux_rest::temp_extract::cache_key(&account, article_id, binding, content, &url, "readability");
+            drop(conn);
+            let html = state.temp_cache.lock().await.get(&key).map(|v| v.html.clone());
+            let html = html.unwrap_or_else(|| detail.content_html.clone().unwrap_or_default());
+            (key, html)
+        };
+        if !session_html.trim().is_empty() {
+            let http = state.http();
+            let backend = translate::ready(&http, sel).await?;
+            let batches = translate::chunk_blocks(&session_html, translate::chunk_budget(&engine));
+            let _ = on_event.send(TranslateEvent::Start { total: batches.len() });
+            let system = translate::translate_system_prompt(translate::language_name(&target));
+            let mut full = String::new();
+            for (i, batch) in batches.iter().enumerate() {
+                let raw = backend.translate_batch(&http, &system, batch, &target).await?;
+                let clean = sanitize::sanitize(raw.trim(), None);
+                full.push_str(&clean);
+                full.push('\n');
+                let _ = on_event.send(TranslateEvent::Batch { html: clean, done: i + 1 });
+            }
+            let final_html = full.trim().to_string();
+            let kind = format!("translation:{target}:{engine}");
+            state.temp_cache.lock().await.insert_derived(temp_key, &kind, final_html.clone());
+            let _ = on_event.send(TranslateEvent::Done { html: final_html });
+            return Ok(());
+        }
+    }
     if source_html.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
     }
@@ -1203,7 +1353,10 @@ pub async fn ai_translate(
     }
 
     let final_html = full.trim().to_string();
-    if !final_html.is_empty() {
+    // REST-managed articles: translation is returned to the current session only.
+    // It is never written to SQLite/derived caches (the translation input may
+    // be a temporary full-text enhancement, which is never persisted).
+    if !final_html.is_empty() && rest_rev.is_none() {
         let conn = state.db.lock().await;
         db::set_translation(&conn, article_id, &final_html, &target)?;
     }
@@ -1308,9 +1461,429 @@ pub async fn freshrss_connect(
     provider: Option<String>,
 ) -> AppResult<()> {
     let state = app.state::<AppState>();
+    {
+        let conn = state.db.lock().await;
+        if miniflux_rest::accounts::active_account(&conn)?.is_some() {
+            return Err(AppError::code("restConflictLegacySync"));
+        }
+    }
     crate::sync::connect(&state.db, &state.http(), &url, &username, &password, provider.as_deref())
         .await
 }
+
+/// Background periodic timer for REST accounts: a lightweight state/membership
+/// check at most every 45 minutes while the desktop app stays resident. The
+/// scheduler only triggers when an enabled REST account opts into auto-sync;
+/// explicit manual sync is always available via the commands below.
+async fn miniflux_rest_flush(app: &AppHandle, account_id: &str) -> AppResult<usize> {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    // Never queue a foreground flush behind a long sync: the sync pipeline pumps
+    // newly queued intents at each batch boundary itself. If the connection is
+    // busy just return 0; the durable intent stays pending for that pump.
+    let mut conn = match state.rest_db.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return Ok(0),
+    };
+    miniflux_rest::service::flush(&mut *conn, http, account_id, &format!("desktop-{}", std::process::id())).await
+}
+
+/// Read-only auto-sync scheduler inputs for the background loop.
+pub fn miniflux_rest_scheduler_due(conn: &rusqlite::Connection) -> Vec<miniflux_rest::accounts::RestAccount> {
+    miniflux_rest::accounts::due_accounts(conn, now_unix_secs()).unwrap_or_default()
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Background scheduled sync for one due REST account. Uses the dedicated
+/// REST writer connection so the UI writer mutex is never held across network
+/// waits; account-level DB lease prevents overlap with manual/GUI/CLI runs.
+pub async fn miniflux_rest_run_scheduled(app: AppHandle, account_id: String) -> AppResult<miniflux_rest::sync::SyncReport> {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    let mut conn = state.rest_db.lock().await;
+    miniflux_rest::service::run_scheduled_sync(&mut *conn, http, &account_id, &format!("scheduler-{}", std::process::id())).await
+}
+
+/// Background pending-outbox flush: uploads queued local intents and verifies
+/// due ACKs for every enabled verified REST account.
+pub async fn miniflux_rest_flush_due(app: AppHandle) -> usize {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    let mut conn = state.rest_db.lock().await;
+    miniflux_rest::service::flush_due_accounts(&mut *conn, &http).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestCapabilitiesView {
+    pub version: String,
+    pub supported: bool,
+    pub ids_endpoint: bool,
+    pub fetch_content: bool,
+    pub advisory_only: bool,
+}
+
+/// Test a REST endpoint/token without persisting anything.
+#[tauri::command]
+pub async fn miniflux_rest_test(url: String, token: String) -> AppResult<serde_json::Value> {
+    let http = miniflux_rest::build_api_http_client(30, &std::env::var("PAPR_NET_PROXY").unwrap_or_default());
+    let base = miniflux_rest::normalize_base_url(&url)?;
+    let api = miniflux_rest::RestApi::new(http, &base, token.trim().to_string());
+    let me = api.me().await.map_err(AppError::from)?;
+    let caps = match api.version().await {
+        Ok(v) => miniflux_rest::accounts::evaluate_capabilities(&v),
+        Err(e) if matches!(e.kind, miniflux_rest::ApiErrorKind::NotFound | miniflux_rest::ApiErrorKind::Protocol) => {
+            return Err(AppError::Other("restUnsupportedVersion: /v1/version unavailable or malformed".into()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let supported = caps.supported && !caps.version.is_empty();
+    Ok(serde_json::json!({
+        "ok": supported,
+        "username": me.username,
+        "isAdmin": me.is_admin,
+        "version": caps.version,
+        "supported": supported,
+        "advisoryOnly": caps.advisory_only,
+        "idsEndpoint": caps.ids_endpoint,
+        "fetchContent": caps.fetch_content,
+        "alreadyConnected": {
+            "version": caps.version,
+        }
+    }))
+}
+
+/// Verify identity, store the token only in the OS credential store, persist
+/// the account transactionally, and return the account summary.
+#[tauri::command]
+pub async fn miniflux_rest_connect(app: AppHandle, url: String, token: String) -> AppResult<miniflux_rest::accounts::ConnectOutcome> {
+    let state = app.state::<AppState>();
+    // Probe identity/capabilities over the network without holding the DB lock;
+    // only the persistence step takes the writer.
+    let base = miniflux_rest::normalize_base_url(&url)?;
+    let (me, caps) = miniflux_rest::accounts::probe_identity(&base, token.trim())
+        .await
+        .map_err(|e| AppError::Other(super_clean(&e.to_string())))?;
+    if !caps.supported {
+        return Err(AppError::Other(format!(
+            "restUnsupportedVersion: {}",
+            if caps.version.is_empty() { "unknown version" } else { &caps.version }
+        )));
+    }
+    let conn = state.db.lock().await;
+    let (acc, already_existed) = miniflux_rest::accounts::save_verified_account(&conn, &base, token.trim(), &me, &caps)?;
+    Ok(miniflux_rest::accounts::ConnectOutcome {
+        account_id: acc.account_id,
+        base_url: acc.base_url,
+        remote_user_id: acc.remote_user_id,
+        remote_username: acc.remote_username,
+        capabilities: caps,
+        already_existed,
+    })
+}
+
+fn super_clean(s: &str) -> String {
+    // Probe errors are already mapped by probe_identity; keep a compact,
+    // token-free diagnostic.
+    miniflux_rest::redact_secrets(s)
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_status(app: AppHandle) -> AppResult<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    let st = miniflux_rest::service::status(&conn)?;
+    let cache = state.temp_cache.lock().await.len();
+    let mut v = serde_json::to_value(&st).map_err(|e| AppError::other(e.to_string()))?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("tempCacheEntries".into(), serde_json::json!(cache));
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_sync(app: AppHandle, account_id: Option<String>) -> AppResult<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    // Dedicated REST writer avoids blocking UI reads/writes during long syncs.
+    // If another REST job owns the connection, report busy instead of hanging.
+    let mut conn = match state.rest_db.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return Err(AppError::code("restAccountBusy")),
+    };
+    let account = match account_id {
+        Some(id) => id,
+        None => miniflux_rest::accounts::active_account(&conn)?.map(|a| a.account_id).ok_or_else(|| AppError::code("restAccountNotFound"))?,
+    };
+    let rep = miniflux_rest::service::run_sync(&mut *conn, http, &account, &format!("desktop-{}", std::process::id())).await?;
+    if let Some(reason) = rep.partial_reason.as_deref() {
+        if reason.contains("paused") { return Err(AppError::code("restSyncPaused")); }
+        if reason.contains("canceled") { return Err(AppError::code("restSyncCanceled")); }
+    }
+    serde_json::to_value(rep).map_err(|e| AppError::other(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_disconnect(app: AppHandle, account_id: String) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    miniflux_rest::service::disconnect(&conn, &account_id)
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_set_auto_extract(app: AppHandle, account_id: String, enabled: bool) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    miniflux_rest::accounts::set_auto_extract(&conn, &account_id, enabled)
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_reconcile(app: AppHandle, account_id: Option<String>) -> AppResult<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    let mut conn = state.rest_db.lock().await;
+    let account = match account_id {
+        Some(id) => id,
+        None => miniflux_rest::accounts::active_account(&conn)?.map(|a| a.account_id).ok_or_else(|| AppError::code("restAccountNotFound"))?,
+    };
+    // Explicit "check now": force state (lightweight ID diff with full
+    // fallback), membership and the bounded history pass; reset their timers.
+    miniflux_rest::accounts::request_full_validation(&conn, &account)?;
+    let rep = miniflux_rest::service::run_sync(&mut *conn, http, &account, &format!("desktop-{}", std::process::id())).await?;
+    serde_json::to_value(rep).map_err(|e| AppError::other(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_cleanup(app: AppHandle, account_id: String) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let mut conn = state.rest_db.lock().await;
+    miniflux_rest::accounts::clear_account_data(&conn, &account_id)
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_set_auto_sync(app: AppHandle, account_id: String, enabled: bool, interval_min: Option<i64>) -> AppResult<miniflux_rest::accounts::RestAccount> {
+    let state = app.state::<AppState>();
+    let mut conn = state.rest_db.lock().await;
+    miniflux_rest::accounts::set_auto_sync(&conn, &account_id, enabled, interval_min)
+}
+
+/// Refresh one REST-managed source: request the server to refresh that source,
+/// then pull only that remote feed's entries without moving account cursors.
+#[tauri::command]
+pub async fn miniflux_rest_refresh_feed(app: AppHandle, feed_id: i64) -> AppResult<usize> {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    let mut conn = state.rest_db.lock().await;
+    let (account, remote_feed_id): (String, i64) = conn.query_row(
+        "SELECT account_id, remote_feed_id FROM miniflux_rest_feed_links WHERE local_feed_id = ?1",
+        rusqlite::params![feed_id], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(|_| AppError::code("notRestFeed"))?;
+    miniflux_rest::service::refresh_feed(&mut *conn, http, &account, remote_feed_id).await
+}
+
+/// Cooperative pause/resume for long REST jobs. The flag is observed at the
+/// next batch boundary; resuming also makes the account immediately due.
+#[tauri::command]
+pub async fn miniflux_rest_set_sync_paused(app: AppHandle, account_id: String, paused: bool) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    miniflux_rest::accounts::set_sync_paused(&conn, &account_id, paused)
+}
+
+/// Ask the active REST sync to stop after its current batch/page. It records
+/// the run as canceled (not failed) and resets the cancel flag.
+#[tauri::command]
+pub async fn miniflux_rest_cancel_sync(app: AppHandle, account_id: String) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    miniflux_rest::accounts::request_sync_cancel(&conn, &account_id)
+}
+
+/// Explicitly ask Miniflux to refresh every currently-bound source (source-side
+/// network action, distinct from ordinary account sync). Errors are surfaced,
+/// not silently converted into an "up to date" result.
+#[tauri::command]
+pub async fn miniflux_rest_refresh_sources(app: AppHandle) -> AppResult<usize> {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    let mut conn = match state.rest_db.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return Err(AppError::code("restAccountBusy")),
+    };
+    let links: Vec<(String, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT fl.account_id, fl.remote_feed_id FROM miniflux_rest_feed_links fl
+             JOIN miniflux_rest_accounts a ON a.account_id = fl.account_id
+             WHERE a.enabled = 1 AND a.auth_state = 'ok' AND fl.remote_state = 'present'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut total = 0usize;
+    let mut failures = Vec::new();
+    for (account, remote_feed_id) in links {
+        match miniflux_rest::service::refresh_feed(&mut *conn, http.clone(), &account, remote_feed_id).await {
+            Ok(n) => total += n,
+            Err(e) => failures.push(format!("feed {remote_feed_id}: {e}")),
+        }
+    }
+    if !failures.is_empty() {
+        return Err(AppError::Other(format!("restRefreshFailed: {}", failures.join("; "))));
+    }
+    Ok(total)
+}
+
+/// Diagnostics and management data for the REST settings panel: conflicts with
+/// their local article id/title, archived entries available for cleanup, recent
+/// sync runs, and the tunable sync budgets.
+#[tauri::command]
+pub async fn miniflux_rest_diagnostics(app: AppHandle) -> AppResult<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    let mut conflicts: Vec<serde_json::Value> = Vec::new();
+    let mut conflict_count = 0i64;
+    for acc in miniflux_rest::accounts::list_accounts(&conn)? {
+        for intent in miniflux_rest::states::list_intents(&conn, &acc.account_id)? {
+            if !matches!(intent.delivery_state.as_str(), "diverged" | "paused" | "paused_uncertain") { continue; }
+            conflict_count += 1;
+            let article_id: Option<i64> = conn.query_row(
+                "SELECT local_article_id FROM miniflux_rest_entry_links WHERE account_id = ?1 AND remote_entry_id = ?2",
+                rusqlite::params![acc.account_id, intent.remote_entry_id], |r| r.get(0),
+            ).ok().flatten();
+            let title: Option<String> = match article_id {
+                Some(aid) => conn.query_row("SELECT title FROM articles WHERE id = ?1", rusqlite::params![aid], |r| r.get(0)).ok(),
+                None => None,
+            };
+            let mut v = serde_json::to_value(&intent).map_err(|e| AppError::other(e.to_string()))?;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("articleId".into(), serde_json::json!(article_id));
+                obj.insert("articleTitle".into(), serde_json::json!(title));
+            }
+            conflicts.push(v);
+        }
+    }
+    let archived_count: i64 = conn.query_row("SELECT COUNT(*) FROM miniflux_rest_entry_links WHERE visibility_state = 'archived'", [], |r| r.get(0)).unwrap_or(0);
+    let archived: Vec<serde_json::Value> = {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.title, f.title, l.remote_entry_id, l.last_verified_at, a.published_at
+               FROM miniflux_rest_entry_links l
+               JOIN articles a ON a.id = l.local_article_id
+               JOIN feeds f ON f.id = a.feed_id
+              WHERE l.visibility_state = 'archived'
+              ORDER BY a.published_at DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(serde_json::json!({
+            "articleId": r.get::<_, i64>(0)?,
+            "title": r.get::<_, String>(1)?,
+            "feedTitle": r.get::<_, String>(2)?,
+            "remoteEntryId": r.get::<_, i64>(3)?,
+            "lastVerifiedAt": r.get::<_, Option<String>>(4)?,
+            "publishedAt": r.get::<_, Option<String>>(5)?,
+        })))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let recent_runs: Vec<serde_json::Value> = {
+        let mut stmt = conn.prepare(
+            "SELECT run_id, kind, state, counts_json, started_at, finished_at, safe_error
+               FROM miniflux_rest_sync_runs ORDER BY run_id DESC LIMIT 8",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(serde_json::json!({
+            "runId": r.get::<_, i64>(0)?,
+            "kind": r.get::<_, String>(1)?,
+            "state": r.get::<_, String>(2)?,
+            "countsJson": r.get::<_, String>(3)?,
+            "startedAt": r.get::<_, String>(4)?,
+            "finishedAt": r.get::<_, Option<String>>(5)?,
+            "safeError": r.get::<_, Option<String>>(6)?,
+        })))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let int_setting = |key: &str, default: i64| -> i64 {
+        crate::db::get_setting(&conn, key).ok().flatten().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(default)
+    };
+    let (sync_paused, sync_cancel_pending) = match miniflux_rest::accounts::active_account(&conn)? {
+        Some(acc) => miniflux_rest::accounts::sync_control_flags(&conn, &acc.account_id).unwrap_or((false, false)),
+        None => (false, false),
+    };
+    Ok(serde_json::json!({
+        "paused": sync_paused,
+        "cancelPending": sync_cancel_pending,
+        "conflictCount": conflict_count,
+        "conflicts": conflicts,
+        "archivedCount": archived_count,
+        "archived": archived,
+        "recentRuns": recent_runs,
+        "settings": {
+            "stateReconcileIntervalMin": int_setting("rest_state_reconcile_interval_min", 45).clamp(5, 1440),
+            "historyDailyBudget": int_setting("rest_history_daily_budget", 2000).clamp(0, 20000),
+            "historyRecheckIntervalMin": int_setting("rest_history_recheck_interval_min", 15).clamp(1, 1440),
+            "historyRecheckPerRun": int_setting("rest_history_recheck_per_run", 200).clamp(0, 2000),
+        }
+    }))
+}
+
+/// Explicit local cleanup of one archived REST article (protected content is
+/// rejected by the repository). Keeps the remote identity row for re-import.
+#[tauri::command]
+pub async fn miniflux_rest_cleanup_archived_entry(app: AppHandle, article_id: i64) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let mut conn = state.rest_db.lock().await;
+    match miniflux_rest::states::route_for_article(&conn, article_id)? {
+        miniflux_rest::states::StateRoute::Rest { account_id, remote_entry_id, .. } => {
+            miniflux_rest::repository::cleanup_archived_entry(&conn, &account_id, remote_entry_id)
+        }
+        _ => Err(AppError::code("notRestArticle")),
+    }
+}
+
+#[tauri::command]
+pub async fn miniflux_rest_update_content(app: AppHandle, article_id: i64) -> AppResult<bool> {
+    let state = app.state::<AppState>();
+    let http = state.http();
+    let mut conn = state.rest_db.lock().await;
+    match miniflux_rest::states::route_for_article(&conn, article_id)? {
+        miniflux_rest::states::StateRoute::Rest { account_id, remote_entry_id, .. } => {
+            miniflux_rest::service::update_content(&mut *conn, http, &account_id, remote_entry_id).await
+        }
+        miniflux_rest::states::StateRoute::Local { .. } => Err(AppError::code("notRestArticle")),
+    }
+}
+
+/// Resolve a state conflict for a REST article explicitly (never automatic).
+#[tauri::command]
+pub async fn miniflux_rest_resolve_conflict(app: AppHandle, article_id: i64, field: String, decision: String) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    match miniflux_rest::states::route_for_article(&conn, article_id)? {
+        miniflux_rest::states::StateRoute::Rest { account_id, remote_entry_id, .. } => {
+            miniflux_rest::states::resolve_conflict(&conn, &account_id, remote_entry_id, &field, &decision)
+        }
+        _ => Err(AppError::code("notRestArticle")),
+    }
+}
+
+/// List rest articles' current outbox intents/conflicts for UI diagnostics.
+#[tauri::command]
+pub async fn miniflux_rest_conflicts(app: AppHandle) -> AppResult<serde_json::Value> {
+    let state = app.state::<AppState>();
+    let conn = state.db.lock().await;
+    let mut rows = Vec::new();
+    for acc in miniflux_rest::accounts::list_accounts(&conn)? {
+        for intent in miniflux_rest::states::list_intents(&conn, &acc.account_id)? {
+            if matches!(intent.delivery_state.as_str(), "diverged" | "paused" | "paused_uncertain" | "acknowledged") {
+                rows.push(intent);
+            }
+        }
+    }
+    serde_json::to_value(rows).map_err(|e| AppError::other(e.to_string()))
+}
+
 
 #[tauri::command]
 pub async fn freshrss_disconnect(app: AppHandle) -> AppResult<()> {

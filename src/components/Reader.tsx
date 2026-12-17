@@ -200,6 +200,7 @@ export default function Reader({ onToast }: Props) {
   // Sites that set X-Frame-Options / CSP frame-ancestors refuse to load this
   // way — the in-frame hint points those back to "open in browser".
   const [viewMode, setViewMode] = useState<"reader" | "web">("reader");
+  const [updatingContent, setUpdatingContent] = useState(false);
   const [tagPick, setTagPick] = useState<{ x: number; y: number } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
@@ -242,6 +243,17 @@ export default function Reader({ onToast }: Props) {
   });
   const a: ArticleDetail | undefined = article.data;
 
+  // Persisted ownership decides extraction behavior. REST articles default to
+  // the authoritative synced body and never inherit the global/local RSS
+  // extracted open mode; only the account's explicit autoExtract opt-in can
+  // trigger automatic temporary extraction when the article is opened.
+  const isRestArticle = a?.contentSource === "miniflux_rest";
+  const isRestArticleRef = useRef(isRestArticle);
+  isRestArticleRef.current = isRestArticle;
+  const [tempExtraction, setTempExtraction] = useState<{ articleId: number; html: string; contentHtml: string } | null>(null);
+  const tempStillCurrent = !!a && tempExtraction?.articleId === a.id && tempExtraction.contentHtml === (a?.contentHtml ?? "");
+  const tempActive = isRestArticle && tempStillCurrent;
+
   // Feed list, so the article's source feed can be checked for its per-feed
   // auto-translate flag. Shared cache key with the sidebar — no extra fetch.
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
@@ -260,13 +272,18 @@ export default function Reader({ onToast }: Props) {
     feedOpenMode === undefined ? undefined : feedOpenMode ?? defaultOpenMode;
 
   const readMinutes = useMemo(() => {
-    return estimateReadMinutes(bodyPlainText(a?.extractedHtml || a?.contentHtml || ""));
+    if (a && a.contentSource === "miniflux_rest") {
+      const temp = tempStillCurrent ? tempExtraction?.html : null;
+      return estimateReadMinutes(bodyPlainText(temp || a?.contentHtml || ""));
+    }
     // Recompute when the body changes — including after full-text extraction
     // replaces the short feed snippet, which keeps the same article id.
-  }, [a?.extractedHtml, a?.contentHtml]);
+    return estimateReadMinutes(bodyPlainText(a?.extractedHtml || a?.contentHtml || ""));
+  }, [a?.extractedHtml, a?.contentHtml, a?.contentSource, tempStillCurrent, tempExtraction]);
 
   // Reset scroll + extraction view on article change.
   useEffect(() => {
+    setTempExtraction(null);
     setShowExtracted(useUi.getState().prefs.defaultOpenMode === "extracted");
     setShowTranslation(false);
     setViewMode("reader");
@@ -288,8 +305,8 @@ export default function Reader({ onToast }: Props) {
       return;
     openModeAppliedRef.current = a.id;
     if (openMode === "web" && a.url) setViewMode("web");
-    else setShowExtracted(openMode === "extracted");
-  }, [a, openMode]);
+    else if (!isRestArticle) setShowExtracted(openMode === "extracted");
+  }, [a, openMode, isRestArticle]);
 
   // Drive the native original-page child webview (page_view.rs) while in web
   // mode. It floats above the DOM, so we measure the host rect and keep the
@@ -497,7 +514,17 @@ export default function Reader({ onToast }: Props) {
   // extracted" while reading an unrelated, un-extracted article.
   const extract = useMutation({
     mutationFn: (articleId: number) => api.extractFulltext(articleId),
-    onSuccess: (_data, articleId) => {
+    onSuccess: (_data: any, articleId: number) => {
+      if (isRestArticleRef.current) {
+        // Session-only enhancement. Never invalidates the article query or
+        // persists; a late result is ignored once another article is shown.
+        if (useUi.getState().selectedArticleId === articleId) {
+          const current = qc.getQueryData<ArticleDetail>(["article", articleId]);
+          setTempExtraction({ articleId, html: String(_data), contentHtml: current?.contentHtml ?? "" });
+          onToast(t("reader.fullTextExtracted"));
+        }
+        return;
+      }
       qc.invalidateQueries({ queryKey: ["article", articleId] });
       // Only the article still on screen should flip into the extracted view
       // and surface the toast.
@@ -506,8 +533,24 @@ export default function Reader({ onToast }: Props) {
         onToast(t("reader.fullTextExtracted"));
       }
     },
-    onError: (e) => reportError(e),
+    onError: (e: any) => reportError(e),
   });
+  // If the authoritative content updates while a temporary result is shown,
+  // discard the temporary result so it can never mask the newer synced body.
+  const lastRestContentRef = useRef<{ id: number; html: string | null } | null>(null);
+  useEffect(() => {
+    if (!a) return;
+    const prev = lastRestContentRef.current;
+    if (isRestArticle && prev && prev.id === a.id && prev.html !== (a.contentHtml ?? null)) {
+      // Authoritative body changed after an explicit server update or sync:
+      // discard the old temporary extraction and any translation job produced
+      // from the previous body so stale content cannot mask the new revision.
+      setTempExtraction(null);
+      setShowTranslation(false);
+      useTranslationJobs.getState().clear(a.id);
+    }
+    lastRestContentRef.current = { id: a.id, html: a.contentHtml ?? null };
+  }, [isRestArticle, tempExtraction, a?.id, a?.contentHtml]);
 
   // The default translation target + engine, switched inline from the toolbar
   // The default target language + engine come from Settings. The toolbar can
@@ -542,10 +585,12 @@ export default function Reader({ onToast }: Props) {
   const startTranslate = useTranslationJobs((s) => s.translate);
   const job = useTranslationJobs((s) => (id != null ? s.jobs[id] : undefined));
 
-  const hasExtracted = !!a?.extractedHtml;
-  const canTranslate = !!(a?.extractedHtml || a?.contentHtml);
+  const hasExtracted = isRestArticle ? tempActive : !!a?.extractedHtml;
+  const canTranslate = isRestArticle ? !!a?.contentHtml : !!(a?.extractedHtml || a?.contentHtml);
   const baseBody =
-    (showExtracted && a?.extractedHtml ? a.extractedHtml : a?.contentHtml) || "";
+    (isRestArticle
+      ? (tempActive ? tempExtraction?.html : a?.contentHtml)
+      : (showExtracted && a?.extractedHtml ? a.extractedHtml : a?.contentHtml)) || "";
   const jobForTarget = job && job.lang === targetLang ? job : undefined;
   const translating = jobForTarget?.status === "translating";
   const cachedValid = !!a?.translatedHtml && a.translatedLang === targetLang;
@@ -629,7 +674,17 @@ export default function Reader({ onToast }: Props) {
   // article — so a failed fetch isn't retried on every re-render.
   const autoExtractedRef = useRef<number | null>(null);
   useEffect(() => {
-    if (openMode !== "extracted" || !a || !a.url || a.extractedHtml) return;
+    if (!a || !a.url) return;
+    if (isRestArticle) {
+      // REST auto-extraction is governed only by the account's explicit
+      // opt-in, never inherited from global/local RSS preferences.
+      if (!a.restAutoExtract) return;
+      if (autoExtractedRef.current === a.id || extract.isPending || tempActive) return;
+      autoExtractedRef.current = a.id;
+      extract.mutate(a.id);
+      return;
+    }
+    if (openMode !== "extracted" || a.extractedHtml) return;
     if (autoExtractedRef.current === a.id || extract.isPending) return;
     // Measure the *decoded* text, not the raw markup. A bare `<[^>]+>` tag
     // strip leaves HTML entities intact, so an entity-heavy stub
@@ -647,7 +702,7 @@ export default function Reader({ onToast }: Props) {
     autoExtractedRef.current = a.id;
     extract.mutate(a.id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [a?.id, a?.extractedHtml, openMode, feedOpenMode]);
+  }, [a?.id, a?.extractedHtml, a?.restAutoExtract, isRestArticle, tempActive, openMode, feedOpenMode]);
 
   // Per-feed auto-translate: when the article's source feed opts in, translate
   // it into the configured target the moment it opens. Fires once per article
@@ -664,11 +719,11 @@ export default function Reader({ onToast }: Props) {
     // A fresh cached translation for the target language needs no new job;
     // just surface it. Otherwise start a background translation.
     if (!(a.translatedHtml && a.translatedLang === targetLang)) {
-      startTranslate(a.id, targetLang, engine);
+      startTranslate(a.id, targetLang, engine, isRestArticle && tempActive);
     }
     setShowTranslation(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [a?.id, autoTranslateFeed, canTranslate, targetLang, engine]);
+  }, [a?.id, autoTranslateFeed, canTranslate, targetLang, engine, isRestArticle, tempActive]);
 
   // Mark the current article read once its foot is reached. Also fires for an
   // article short enough to need no scrolling at all (`scrollHeight` already
@@ -844,7 +899,10 @@ export default function Reader({ onToast }: Props) {
   // starts a fresh job (the store skips only a duplicate in-flight one).
   const run = (lang: string, eng: string) => {
     if (!canTranslate) return;
-    startTranslate(a.id, lang, eng);
+    // REST: when temporary full text is the active body, translate it for this
+    // session only. Otherwise use the authoritative synced body. Neither is
+    // persisted to SQLite caches for REST articles.
+    startTranslate(a.id, lang, eng, isRestArticle && tempActive);
     setShowTranslation(true);
   };
 
@@ -891,9 +949,14 @@ export default function Reader({ onToast }: Props) {
           className={`tb-btn ${hasExtracted && showExtracted ? "on" : ""} ${
             extract.isPending ? "spinning" : ""
           }`}
-          onClick={() =>
-            hasExtracted ? setShowExtracted((v) => !v) : extract.mutate(a.id)
-          }
+          onClick={() => {
+            if (isRestArticle) {
+              if (tempActive) setTempExtraction(null);
+              else extract.mutate(a.id);
+            } else {
+              hasExtracted ? setShowExtracted((v) => !v) : extract.mutate(a.id);
+            }
+          }}
           // Extraction needs the source URL; without one (and nothing
           // extracted yet) the button can only error, so disable it.
           disabled={extract.isPending || (!hasExtracted && !a.url)}
@@ -904,6 +967,27 @@ export default function Reader({ onToast }: Props) {
         >
           <Icon name="text" size={16} />
         </button>
+        {isRestArticle && (
+          <button
+            className="tb-btn"
+            title={t("reader.tbRestUpdateContent")}
+            aria-label={t("reader.tbRestUpdateContent")}
+            disabled={updatingContent}
+            onClick={() => {
+              if (!window.confirm(t("reader.restUpdateConfirm"))) return;
+              setUpdatingContent(true);
+              api.minifluxRestUpdateContent(a.id)
+                .then(() => {
+                  qc.invalidateQueries({ queryKey: ["article", a.id] });
+                  onToast(t("reader.restUpdateDone"));
+                })
+                .catch(reportError)
+                .finally(() => setUpdatingContent(false));
+            }}
+          >
+            <Icon name="refresh" size={16} />
+          </button>
+        )}
         <button
           className="tb-btn"
           title={t("reader.tbShare")}
@@ -1199,6 +1283,24 @@ export default function Reader({ onToast }: Props) {
             </div>
           )}
 
+          {isRestArticle && (() => {
+            const rows = [
+              { field: "read" as const, state: a.restReadState },
+              { field: "starred" as const, state: a.restStarredState },
+            ].filter((r) => r.state === "diverged" || r.state === "paused" || r.state === "paused_uncertain");
+            if (rows.length === 0) return null;
+            return (
+              <div className="modal-hint" data-rest-conflict style={{ margin: "0 0 14px", padding: "8px 10px", border: "1px solid var(--border)", borderRadius: 8 }}>
+                {rows.map(({ field, state }) => (
+                  <div key={field} style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 4 }}>
+                    <span>{t("reader.restConflict", { state })} · {field === "read" ? t("settings.sync.restFieldRead") : t("settings.sync.restFieldStarred")}</span>
+                    <button className="s-btn" onClick={() => { api.minifluxRestResolveConflict(a.id, field, "accept_remote").then(() => qc.invalidateQueries({ queryKey: ["article", a.id] })).catch(reportError); }}>{t("reader.restUseRemote")}</button>
+                    <button className="s-btn" onClick={() => { api.minifluxRestResolveConflict(a.id, field, "retry_local").then(() => qc.invalidateQueries({ queryKey: ["article", a.id] })).catch(reportError); }}>{t("reader.restRetryLocal")}</button>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
           <div
             className="article-body"
             ref={bodyRef}
@@ -1226,6 +1328,7 @@ export default function Reader({ onToast }: Props) {
         key={a.id}
         open={aiOpen}
         article={a}
+        useTemporary={isRestArticle && tempActive}
         onClose={() => setAiOpen(false)}
       />
 
@@ -1311,10 +1414,13 @@ export default function Reader({ onToast }: Props) {
 function AIDrawer({
   open,
   article,
+  useTemporary = false,
   onClose,
 }: {
   open: boolean;
   article: ArticleDetail;
+  /** REST session summary uses the temporary full-text body when active. */
+  useTemporary?: boolean;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
@@ -1324,6 +1430,12 @@ function AIDrawer({
   // this component by article id, so a switch remounts it and re-runs this
   // initialiser — no separate "reset on article change" effect is needed.
   const [text, setText] = useState<string | null>(article.aiSummary);
+  // A REST summary generated from the temporary body is kept only while this
+  // drawer/body stays mounted; switching body drops it and can regenerate.
+  const [tempText, setTempText] = useState<string | null>(null);
+  const [tempFailedFor, setTempFailedFor] = useState<string | null>(null);
+  const tempToken = useTemporary ? "temporary" : "authoritative";
+  useEffect(() => { setTempText(null); setTempFailedFor(null); }, [tempToken]);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -1339,7 +1451,9 @@ function AIDrawer({
   // again whenever the user hits Retry. `failed` is in the guard so a failed
   // run isn't silently re-attempted just because the drawer was reopened.
   useEffect(() => {
-    if (!open || busy || text || failed) return;
+    if (useTemporary) {
+      if (!open || busy || tempText || tempFailedFor === tempToken) return;
+    } else if (!open || busy || text || failed) return;
     const run = ++runRef.current;
     let cancelled = false;
     // Whether the stream settled (resolved or rejected) on its own. If the
@@ -1354,23 +1468,29 @@ function AIDrawer({
     // never emit an `error` event.
     let sawErrorEvent = false;
     setBusy(true);
-    setText("");
+    if (useTemporary) setTempText(""); else setText("");
+    let accumulated = "";
     api
       .aiSummarize(article.id, (ev) => {
         if (cancelled) return;
-        if (ev.type === "delta") setText((s) => (s ?? "") + ev.data);
+        if (ev.type === "delta") {
+          accumulated += ev.data;
+          if (useTemporary) setTempText(accumulated); else setText((s) => (s ?? "") + ev.data);
+        }
         else if (ev.type === "error") {
           sawErrorEvent = true;
-          setFailed(true);
+          if (useTemporary) setTempFailedFor(tempToken); else setFailed(true);
           toast.error(ev.data);
         }
-      })
+      }, useTemporary)
       .then(() => {
-        if (!cancelled) qc.invalidateQueries({ queryKey: ["article", article.id] });
+        // REST temporary summaries are session-only; never refetch cached DB
+        // summary as if it were generated from the temporary body.
+        if (!cancelled && !useTemporary) qc.invalidateQueries({ queryKey: ["article", article.id] });
       })
       .catch((e) => {
         if (!cancelled && !sawErrorEvent) {
-          setFailed(true);
+          if (useTemporary) setTempFailedFor(tempToken); else setFailed(true);
           reportError(e);
         }
       })
@@ -1387,20 +1507,22 @@ function AIDrawer({
       // (it is never persisted), so drop the partial fragment held here too.
       // Reopening then re-generates from scratch instead of showing — and
       // permanently freezing on — a truncated half-summary.
-      if (!settled) setText(article.aiSummary);
+      if (!settled) {
+        if (useTemporary) setTempText(null); else setText(article.aiSummary);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, article.id, retry]);
+  }, [open, article.id, retry, tempToken]);
 
-  const loading = busy && !text;
+  const displayText = useTemporary ? tempText : text;
+  const loading = busy && !displayText;
   const onRetry = () => {
-    setText("");
-    setFailed(false);
+    if (useTemporary) { setTempText(""); setTempFailedFor(null); } else { setText(""); setFailed(false); }
     setRetry((n) => n + 1);
   };
   // Parse + sanitize the summary only when the text changes, not on every
   // AIDrawer re-render (e.g. each open/close toggle).
-  const html = useMemo(() => (text ? renderMarkdown(text) : ""), [text]);
+  const html = useMemo(() => (displayText ? renderMarkdown(displayText) : ""), [displayText]);
 
   return (
     <div

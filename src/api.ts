@@ -157,10 +157,11 @@ export const exportOpml = () => invoke<string>("export_opml");
 export function aiSummarize(
   articleId: number,
   onToken: (e: AiEvent) => void,
+  useTemporary?: boolean,
 ): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
-  return invoke<void>("ai_summarize", { articleId, onToken: channel });
+  return invoke<void>("ai_summarize", { articleId, onToken: channel, useTemporary: useTemporary ?? null });
 }
 
 export function aiAsk(
@@ -187,10 +188,11 @@ export function aiTranslate(
   lang: string,
   engine: string,
   onEvent: (e: TranslateEvent) => void,
+  useTemporary?: boolean,
 ): Promise<void> {
   const channel = new Channel<TranslateEvent>();
   channel.onmessage = onEvent;
-  return invoke<void>("ai_translate", { articleId, lang, engine, onEvent: channel });
+  return invoke<void>("ai_translate", { articleId, lang, engine, onEvent: channel, useTemporary: useTemporary ?? null });
 }
 
 /** Translate only the list preview fields for an article and persist them in the
@@ -258,6 +260,127 @@ export const freshrssConnect = (
 ) => invoke<void>("freshrss_connect", { url, username, password, provider });
 export const freshrssDisconnect = () => invoke<void>("freshrss_disconnect");
 export const freshrssSync = () => invoke<number>("freshrss_sync");
+
+// ── Miniflux REST provider ──
+export interface RestCapabilities {
+  version: string;
+  idsEndpoint: boolean;
+  absoluteStarred: boolean;
+  fetchContent: boolean;
+  supported: boolean;
+  advisoryOnly: boolean;
+}
+export interface RestAccount {
+  account_id: string;
+  base_url: string;
+  remote_user_id: number;
+  remote_username: string;
+  secret_ref: string;
+  capability_version: string | null;
+  binding_revision: number;
+  enabled: boolean;
+  auth_state: string;
+  last_success_at: string | null;
+  auto_extract: boolean;
+  auto_sync: boolean;
+  sync_interval_min: number;
+  next_sync_at: number | null;
+  last_sync_attempt_at: number | null;
+  last_sync_error: string | null;
+}
+export interface RestStatus {
+  accounts: RestAccount[];
+  active: RestAccount | null;
+  pending_intents: number;
+  temporary_cache_entries: number;
+  version_supported: boolean;
+  tempCacheEntries?: number;
+}
+export interface RestConnectOutcome {
+  account_id: string;
+  base_url: string;
+  remote_user_id: number;
+  remote_username: string;
+  capabilities: RestCapabilities;
+  already_existed: boolean;
+}
+export interface RestConflict {
+  account_id: string;
+  remote_entry_id: number;
+  field: string;
+  desired_value: boolean;
+  revision: number;
+  attempt_count: number;
+  delivery_state: string;
+  last_error: string | null;
+  articleId: number | null;
+  articleTitle: string | null;
+}
+export interface RestArchivedEntry {
+  articleId: number;
+  title: string;
+  feedTitle: string;
+  remoteEntryId: number;
+  lastVerifiedAt: string | null;
+  publishedAt: string | null;
+}
+export interface RestSyncRun {
+  runId: number;
+  kind: string;
+  state: string;
+  countsJson: string;
+  startedAt: string;
+  finishedAt: string | null;
+  safeError: string | null;
+}
+export interface RestSyncSettings {
+  stateReconcileIntervalMin: number;
+  historyDailyBudget: number;
+  historyRecheckIntervalMin: number;
+  historyRecheckPerRun: number;
+}
+export interface RestDiagnostics {
+  paused: boolean;
+  cancelPending: boolean;
+  conflictCount: number;
+  conflicts: RestConflict[];
+  archivedCount: number;
+  archived: RestArchivedEntry[];
+  recentRuns: RestSyncRun[];
+  settings: RestSyncSettings;
+}
+export const minifluxRestTest = (url: string, token: string) =>
+  invoke<{ ok: boolean; username: string; version: string; supported: boolean; advisoryOnly: boolean; idsEndpoint: boolean; fetchContent: boolean }>("miniflux_rest_test", { url, token });
+export const minifluxRestConnect = (url: string, token: string) =>
+  invoke<RestConnectOutcome>("miniflux_rest_connect", { url, token });
+export const minifluxRestStatus = () => invoke<RestStatus>("miniflux_rest_status");
+export const minifluxRestSync = (accountId?: string) =>
+  invoke<Record<string, unknown>>("miniflux_rest_sync", { accountId: accountId ?? null });
+export const minifluxRestDisconnect = (accountId: string) =>
+  invoke<void>("miniflux_rest_disconnect", { accountId });
+export const minifluxRestSetAutoExtract = (accountId: string, enabled: boolean) =>
+  invoke<void>("miniflux_rest_set_auto_extract", { accountId, enabled });
+export const minifluxRestSetAutoSync = (accountId: string, enabled: boolean, intervalMin?: number) =>
+  invoke<RestAccount>("miniflux_rest_set_auto_sync", { accountId, enabled, intervalMin: intervalMin ?? null });
+export const minifluxRestRefreshFeed = (feedId: number) =>
+  invoke<number>("miniflux_rest_refresh_feed", { feedId });
+export const minifluxRestCleanupArchivedEntry = (articleId: number) =>
+  invoke<void>("miniflux_rest_cleanup_archived_entry", { articleId });
+export const minifluxRestReconcile = (accountId?: string) =>
+  invoke<Record<string, unknown>>("miniflux_rest_reconcile", { accountId: accountId ?? null });
+export const minifluxRestCleanup = (accountId: string) =>
+  invoke<void>("miniflux_rest_cleanup", { accountId });
+export const minifluxRestUpdateContent = (articleId: number) =>
+  invoke<boolean>("miniflux_rest_update_content", { articleId });
+export const minifluxRestResolveConflict = (articleId: number, field: "read" | "starred", decision: "accept_remote" | "retry_local") =>
+  invoke<void>("miniflux_rest_resolve_conflict", { articleId, field, decision });
+export const minifluxRestConflicts = () => invoke<Array<Record<string, unknown>>>("miniflux_rest_conflicts");
+export const minifluxRestRefreshSources = () => invoke<number>("miniflux_rest_refresh_sources");
+export const minifluxRestSetSyncPaused = (accountId: string, paused: boolean) =>
+  invoke<void>("miniflux_rest_set_sync_paused", { accountId, paused });
+export const minifluxRestCancelSync = (accountId: string) =>
+  invoke<void>("miniflux_rest_cancel_sync", { accountId });
+export const minifluxRestDiagnostics = () => invoke<RestDiagnostics>("miniflux_rest_diagnostics");
 
 // ── tray ──
 export const refreshTray = () => invoke<void>("refresh_tray");

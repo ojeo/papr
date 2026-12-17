@@ -12,6 +12,11 @@ pub struct AppState {
     /// and the background scheduler hold this exclusively; access is short and
     /// synchronous, so the lock is never held across `.await`.
     pub db: Mutex<Connection>,
+    /// Dedicated REST writer connection: long network syncs/database work use
+    /// this instead of holding the UI `db` mutex across awaits. WAL + SQLite
+    /// busy_timeout coordinates with the main connection; task leases provide
+    /// account-level single-flight across processes.
+    pub rest_db: Mutex<Connection>,
     /// A small pool of read-only connections for UI queries. Under WAL these
     /// run concurrently with the writer (and each other), so the interface
     /// stays responsive while a background refresh is writing.
@@ -28,6 +33,9 @@ pub struct AppState {
     /// command and the periodic scheduler can otherwise fire concurrently —
     /// `try_lock` lets a second run bow out instead of duplicating the work.
     pub refresh_lock: Mutex<()>,
+    /// Session-only temporary full-text extraction results for REST-managed
+    /// articles. In-memory bounded LRU; never written to SQLite or disk.
+    pub temp_cache: Mutex<crate::miniflux_rest::temp_extract::TempExtractionCache>,
     /// A `papr://subscribe` URL delivered before the webview registered its
     /// `deep-link-subscribe` listener — typically a cold-start launch where the
     /// link arrives during `setup()`. The frontend drains this once on mount
@@ -38,14 +46,16 @@ pub struct AppState {
 
 impl AppState {
     /// Build the shared state. `readers` must be non-empty.
-    pub fn new(db: Connection, readers: Vec<Connection>, http: Client) -> Self {
+    pub fn new(db: Connection, rest_db: Connection, readers: Vec<Connection>, http: Client) -> Self {
         assert!(!readers.is_empty(), "read pool must have at least one connection");
         Self {
             db: Mutex::new(db),
+            rest_db: Mutex::new(rest_db),
             readers: readers.into_iter().map(Mutex::new).collect(),
             next_reader: AtomicUsize::new(0),
             http: RwLock::new(http),
             refresh_lock: Mutex::new(()),
+            temp_cache: Mutex::new(crate::miniflux_rest::temp_extract::TempExtractionCache::new()),
             pending_deep_link: std::sync::Mutex::new(None),
         }
     }

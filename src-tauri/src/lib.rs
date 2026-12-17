@@ -6,7 +6,7 @@
 // `papr-core` (shared with the agent CLI). Re-export them under their original
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
-pub use papr_core::{ai, db, error, extraction, ingestion, models, opml, sanitize, sync};
+pub use papr_core::{ai, db, error, extraction, ingestion, miniflux_rest, models, opml, sanitize, sync};
 
 mod backing;
 mod commands;
@@ -87,12 +87,15 @@ pub fn run() {
                 fs::create_dir_all(&data_dir)?;
                 let db_path = data_dir.join("papr.db");
                 let conn = db::open(&db_path)?;
+                // Dedicated writer for long REST synchronization work so the
+                // UI's main db mutex is not held across network waits.
+                let rest_conn = db::open(&db_path)?;
                 let readers = (0..READ_POOL_SIZE)
                     .map(|_| db::open_reader(&db_path))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok((conn, readers, db_path))
+                Ok((conn, rest_conn, readers, db_path))
             })();
-            let (conn, readers, db_path) = match opened {
+            let (conn, rest_conn, readers, db_path) = match opened {
                 Ok(connections) => connections,
                 Err(error) => {
                     let handle = app.handle().clone();
@@ -128,7 +131,7 @@ pub fn run() {
             let theme = db::get_setting(&conn, "theme").ok().flatten();
             let dark_shade = db::get_setting(&conn, "dark_shade").ok().flatten();
 
-            app.manage(AppState::new(conn, readers, http));
+            app.manage(AppState::new(conn, rest_conn, readers, http));
 
             // ── papr:// deep links (feature F6) ───────────────────────
             // Registered after `app.manage` so the handler can always reach
@@ -207,6 +210,7 @@ pub fn run() {
 
             // ── Background refresh scheduler ──────────────────────────
             scheduler::spawn_scheduler(app.handle().clone());
+            scheduler::spawn_rest_scheduler(app.handle().clone());
 
             // Reflect the current unread count on the Dock badge at launch.
             let badge_handle = app.handle().clone();
@@ -293,6 +297,24 @@ pub fn run() {
             commands::freshrss_disconnect,
             commands::freshrss_status,
             commands::freshrss_sync,
+            commands::miniflux_rest_test,
+            commands::miniflux_rest_connect,
+            commands::miniflux_rest_status,
+            commands::miniflux_rest_sync,
+            commands::miniflux_rest_disconnect,
+            commands::miniflux_rest_set_auto_extract,
+            commands::miniflux_rest_reconcile,
+            commands::miniflux_rest_cleanup,
+            commands::miniflux_rest_update_content,
+            commands::miniflux_rest_resolve_conflict,
+            commands::miniflux_rest_conflicts,
+            commands::miniflux_rest_set_auto_sync,
+            commands::miniflux_rest_refresh_feed,
+            commands::miniflux_rest_cleanup_archived_entry,
+            commands::miniflux_rest_refresh_sources,
+            commands::miniflux_rest_diagnostics,
+            commands::miniflux_rest_set_sync_paused,
+            commands::miniflux_rest_cancel_sync,
             commands::refresh_tray,
             commands::set_native_backing,
             commands::take_pending_deep_link,

@@ -30,7 +30,7 @@ interface TranslationState {
    *  no-op if an identical job (same language and engine) is already running; any
    *  other in-flight or finished job is replaced (e.g. to retry, switch language,
    *  or switch engine). */
-  translate: (articleId: number, lang: string, engine: string) => void;
+  translate: (articleId: number, lang: string, engine: string, useTemporary?: boolean) => void;
   /** Drop a job (e.g. after its cached result has been read back from the DB). */
   clear: (articleId: number) => void;
 }
@@ -46,7 +46,7 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
   return {
     jobs: {},
 
-    translate: (articleId, lang, engine) => {
+    translate: (articleId, lang, engine, useTemporary) => {
       const cur = get().jobs[articleId];
       // An identical job already streaming — leave it alone. A job for a
       // different language/engine (or a finished one) is replaced below so the
@@ -77,7 +77,7 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
           } else if (e.type === "done") {
             patch(articleId, (j) => ({ ...j, html: e.data.html, status: "done" }));
           }
-        })
+        }, useTemporary)
         .then(() => {
           // The `done` event normally flips the status; guard against it being
           // missed so a finished job never sticks on "translating".

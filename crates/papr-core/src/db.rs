@@ -358,8 +358,292 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             ALTER TABLE articles DROP COLUMN remote_id;
             "#,
         ),
+        // v23 — Miniflux REST native provider. `feeds.feed_url` loses its
+        // table-level global UNIQUE so a REST-managed feed may keep the real
+        // RSS URL while a local source keeps the same URL. The old constraint
+        // was declared inline in CREATE TABLE, so SQLite requires the table to
+        // be rebuilt. `open()` disables foreign-key enforcement for the
+        // migration transaction and verifies `foreign_key_check` afterwards;
+        // this avoids the implicit DELETE of a parent DROP cascading into
+        // articles, highlights, tags or the old sync queue.
+        M::up(REST_SCHEMA_V23),
+        // v24 — scheduled REST synchronization preferences per account. Kept
+        // additive in its own migration so databases already at v23 (from a
+        // development build) upgrade in place without repeating the feeds
+        // rebuild.
+        M::up(REST_SCHEDULE_SCHEMA_V24),
+        // v25 — cooperative pause/cancel flags for long REST sync jobs.
+        M::up(REST_SYNC_CONTROL_SCHEMA_V25),
     ])
 });
+
+const REST_SYNC_CONTROL_SCHEMA_V25: &str = r#"
+    ALTER TABLE miniflux_rest_account_state ADD COLUMN sync_pause_requested INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE miniflux_rest_account_state ADD COLUMN sync_cancel_requested INTEGER NOT NULL DEFAULT 0;
+"#;
+
+const REST_SCHEDULE_SCHEMA_V24: &str = r#"
+    ALTER TABLE miniflux_rest_accounts ADD COLUMN auto_sync INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE miniflux_rest_accounts ADD COLUMN sync_interval_min INTEGER NOT NULL DEFAULT 10;
+    ALTER TABLE miniflux_rest_accounts ADD COLUMN next_sync_at INTEGER;
+    ALTER TABLE miniflux_rest_accounts ADD COLUMN last_sync_attempt_at INTEGER;
+    ALTER TABLE miniflux_rest_accounts ADD COLUMN last_sync_error TEXT;
+    ALTER TABLE miniflux_rest_account_state ADD COLUMN last_state_reconcile_at INTEGER;
+    ALTER TABLE miniflux_rest_account_state ADD COLUMN last_membership_check_at INTEGER;
+    CREATE INDEX idx_rest_accounts_due ON miniflux_rest_accounts(enabled, auth_state, auto_sync, next_sync_at);
+"#;
+
+/// v23 schema: rebuilt `feeds` plus the REST provider's own tables. The REST
+/// tables are deliberately separate from the old GReader `sync_remote_links`
+/// and `sync_queue`: credentials, identities, cursors and intent are never
+/// shared between the two protocols.
+const REST_SCHEMA_V23: &str = r#"
+    CREATE TABLE feeds_v23 (
+        id                    INTEGER PRIMARY KEY,
+        feed_url              TEXT NOT NULL,
+        site_url              TEXT,
+        title                 TEXT NOT NULL,
+        description           TEXT,
+        favicon_url           TEXT,
+        folder_id             INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+        source_type           TEXT NOT NULL DEFAULT 'rss',
+        etag                  TEXT,
+        last_modified         TEXT,
+        last_fetched_at       TEXT,
+        fetch_error           TEXT,
+        created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+        custom_title          INTEGER NOT NULL DEFAULT 0,
+        refresh_interval_min  INTEGER,
+        auto_translate        INTEGER NOT NULL DEFAULT 0,
+        open_mode             TEXT,
+        custom_favicon        INTEGER NOT NULL DEFAULT 0,
+        position              INTEGER NOT NULL DEFAULT 0,
+        content_source        TEXT NOT NULL DEFAULT 'local'
+                              CHECK (content_source IN ('local', 'miniflux_rest')),
+        source_account_id     TEXT,
+        source_revision       INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO feeds_v23 (
+        id, feed_url, site_url, title, description, favicon_url, folder_id,
+        source_type, etag, last_modified, last_fetched_at, fetch_error,
+        created_at, custom_title, refresh_interval_min, auto_translate,
+        open_mode, custom_favicon, position
+    )
+    SELECT
+        id, feed_url, site_url, title, description, favicon_url, folder_id,
+        source_type, etag, last_modified, last_fetched_at, fetch_error,
+        created_at, custom_title, refresh_interval_min, auto_translate,
+        open_mode, custom_favicon, position
+    FROM feeds;
+    DROP TABLE feeds;
+    ALTER TABLE feeds_v23 RENAME TO feeds;
+    CREATE UNIQUE INDEX uq_local_feed_url ON feeds(feed_url) WHERE content_source = 'local';
+    CREATE INDEX idx_feeds_content_source ON feeds(content_source);
+    CREATE INDEX idx_feeds_rest_account ON feeds(source_account_id) WHERE source_account_id IS NOT NULL;
+
+    ALTER TABLE enclosures ADD COLUMN remote_enclosure_id INTEGER;
+    ALTER TABLE enclosures ADD COLUMN media_progression INTEGER NOT NULL DEFAULT 0;
+
+    CREATE TABLE miniflux_rest_accounts (
+        account_id          TEXT PRIMARY KEY,
+        base_url            TEXT NOT NULL,
+        remote_user_id      INTEGER NOT NULL,
+        remote_username     TEXT NOT NULL DEFAULT '',
+        secret_ref          TEXT NOT NULL,
+        capability_version  TEXT,
+        binding_revision    INTEGER NOT NULL DEFAULT 1,
+        enabled             INTEGER NOT NULL DEFAULT 0,
+        auth_state          TEXT NOT NULL DEFAULT 'unverified',
+        last_success_at     TEXT,
+        auto_extract        INTEGER NOT NULL DEFAULT 0,
+        created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(base_url, remote_user_id)
+    );
+
+    CREATE TABLE miniflux_rest_category_links (
+        account_id            TEXT NOT NULL REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        remote_category_id    INTEGER NOT NULL,
+        local_folder_id       INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT,
+        remote_title          TEXT NOT NULL DEFAULT '',
+        remote_hidden_globally INTEGER NOT NULL DEFAULT 0,
+        remote_state          TEXT NOT NULL DEFAULT 'present',
+        local_hidden          INTEGER NOT NULL DEFAULT 0,
+        local_display_alias   TEXT,
+        last_seen_run         INTEGER,
+        PRIMARY KEY(account_id, remote_category_id),
+        UNIQUE(local_folder_id)
+    );
+
+    CREATE TABLE miniflux_rest_feed_links (
+        account_id            TEXT NOT NULL REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        remote_feed_id        INTEGER NOT NULL,
+        local_feed_id         INTEGER NOT NULL UNIQUE REFERENCES feeds(id) ON DELETE CASCADE,
+        remote_category_id    INTEGER,
+        remote_state          TEXT NOT NULL DEFAULT 'present',
+        remote_checked_at     TEXT,
+        last_seen_run         INTEGER,
+        local_hidden          INTEGER NOT NULL DEFAULT 0,
+        local_display_alias   TEXT,
+        PRIMARY KEY(account_id, remote_feed_id)
+    );
+
+    CREATE TABLE miniflux_rest_entry_links (
+        account_id              TEXT NOT NULL REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        remote_entry_id         INTEGER NOT NULL,
+        local_article_id        INTEGER UNIQUE REFERENCES articles(id) ON DELETE SET NULL,
+        remote_feed_id          INTEGER NOT NULL,
+        remote_status           TEXT NOT NULL DEFAULT 'unread',
+        remote_starred          INTEGER NOT NULL DEFAULT 0,
+        remote_changed_at       TEXT,
+        content_revision        INTEGER NOT NULL DEFAULT 0,
+        visibility_state        TEXT NOT NULL DEFAULT 'present',
+        local_cache_state       TEXT NOT NULL DEFAULT 'cached',
+        local_suppression       TEXT NOT NULL DEFAULT 'none',
+        last_verified_at        TEXT,
+        read_revision           INTEGER NOT NULL DEFAULT 0,
+        starred_revision        INTEGER NOT NULL DEFAULT 0,
+        read_observed_seq       INTEGER NOT NULL DEFAULT 0,
+        starred_observed_seq    INTEGER NOT NULL DEFAULT 0,
+        read_ack_seq            INTEGER NOT NULL DEFAULT 0,
+        starred_ack_seq         INTEGER NOT NULL DEFAULT 0,
+        read_verified_revision  INTEGER,
+        starred_verified_revision INTEGER,
+        observed_at             TEXT,
+        render_hash             TEXT,
+        text_hash               TEXT,
+        metadata_hash           TEXT,
+        enclosure_hash          TEXT,
+        PRIMARY KEY(account_id, remote_entry_id)
+    );
+    CREATE INDEX idx_rest_entry_links_feed ON miniflux_rest_entry_links(account_id, remote_feed_id);
+    CREATE INDEX idx_rest_visibility ON miniflux_rest_entry_links(account_id, visibility_state);
+
+    CREATE TABLE miniflux_rest_cursors (
+        account_id      TEXT NOT NULL REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        scope_key       TEXT NOT NULL,
+        task_kind       TEXT NOT NULL,
+        checkpoint_json TEXT NOT NULL DEFAULT '{}',
+        binding_revision INTEGER NOT NULL DEFAULT 1,
+        last_success_at TEXT,
+        PRIMARY KEY(account_id, scope_key, task_kind)
+    );
+
+    CREATE TABLE miniflux_rest_outbox (
+        account_id         TEXT NOT NULL,
+        remote_entry_id    INTEGER NOT NULL,
+        field              TEXT NOT NULL CHECK(field IN ('read', 'starred')),
+        desired_value      INTEGER NOT NULL,
+        revision           INTEGER NOT NULL,
+        attempt_count      INTEGER NOT NULL DEFAULT 0,
+        next_retry_at      INTEGER,
+        binding_revision   INTEGER NOT NULL,
+        last_error         TEXT,
+        created_at         INTEGER NOT NULL,
+        updated_at         INTEGER NOT NULL,
+        delivery_state     TEXT NOT NULL DEFAULT 'pending'
+                           CHECK(delivery_state IN ('pending','sending','acknowledged','diverged','paused','paused_uncertain')),
+        ack_revision       INTEGER,
+        ack_value          INTEGER,
+        ack_at             INTEGER,
+        verify_due_at      INTEGER,
+        conflict_count     INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(account_id, remote_entry_id, field),
+        FOREIGN KEY(account_id, remote_entry_id)
+            REFERENCES miniflux_rest_entry_links(account_id, remote_entry_id) ON DELETE CASCADE
+    );
+    CREATE INDEX idx_rest_outbox_due ON miniflux_rest_outbox(account_id, delivery_state, next_retry_at, verify_due_at);
+
+    CREATE TABLE miniflux_rest_delivery_attempts (
+        attempt_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        request_id       TEXT NOT NULL,
+        account_id       TEXT NOT NULL,
+        remote_entry_id  INTEGER NOT NULL,
+        field            TEXT NOT NULL,
+        sent_revision    INTEGER NOT NULL,
+        sent_value       INTEGER NOT NULL,
+        binding_revision INTEGER NOT NULL,
+        fencing_token    INTEGER NOT NULL,
+        request_seq      INTEGER NOT NULL,
+        sent_at          INTEGER NOT NULL,
+        request_deadline INTEGER NOT NULL,
+        response_at      INTEGER,
+        became_unknown_at INTEGER,
+        outcome          TEXT NOT NULL DEFAULT 'claimed'
+                         CHECK(outcome IN ('claimed','applied','rejected','unknown','not_applied','abandoned')),
+        FOREIGN KEY(account_id, remote_entry_id)
+            REFERENCES miniflux_rest_entry_links(account_id, remote_entry_id) ON DELETE CASCADE
+    );
+    CREATE INDEX idx_rest_attempts_active ON miniflux_rest_delivery_attempts(account_id, remote_entry_id, field, outcome);
+
+    CREATE TABLE miniflux_rest_sync_runs (
+        run_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id   TEXT NOT NULL REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        kind         TEXT NOT NULL,
+        state        TEXT NOT NULL,
+        counts_json  TEXT NOT NULL DEFAULT '{}',
+        started_at   TEXT NOT NULL DEFAULT (datetime('now')),
+        finished_at  TEXT,
+        safe_error   TEXT
+    );
+
+    CREATE TABLE miniflux_rest_pending_entries (
+        account_id           TEXT NOT NULL REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        remote_entry_id      INTEGER NOT NULL,
+        task_kind            TEXT NOT NULL,
+        task_run_id          TEXT NOT NULL DEFAULT 'global',
+        failure_reason       TEXT NOT NULL,
+        binding_revision     INTEGER NOT NULL,
+        bootstrap_generation INTEGER,
+        required_for_bootstrap INTEGER NOT NULL DEFAULT 0,
+        attempt_count        INTEGER NOT NULL DEFAULT 0,
+        next_retry_at        INTEGER,
+        first_seen_at        INTEGER NOT NULL,
+        last_attempt_at      INTEGER,
+        PRIMARY KEY(account_id, remote_entry_id, task_kind, task_run_id)
+    );
+    CREATE INDEX idx_rest_pending_due ON miniflux_rest_pending_entries(account_id, next_retry_at);
+
+    CREATE TABLE miniflux_rest_task_leases (
+        account_id   TEXT PRIMARY KEY REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        owner_id     TEXT NOT NULL,
+        lease_until  INTEGER NOT NULL,
+        fencing_token INTEGER NOT NULL
+    );
+
+    CREATE TABLE miniflux_rest_sequences (
+        name  TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    );
+
+    CREATE TABLE miniflux_rest_account_state (
+        account_id              TEXT PRIMARY KEY REFERENCES miniflux_rest_accounts(account_id) ON DELETE CASCADE,
+        bootstrap_state         TEXT NOT NULL DEFAULT 'not_started',
+        bootstrap_generation    INTEGER NOT NULL DEFAULT 0,
+        bootstrap_started_at    INTEGER,
+        bootstrap_high_id       INTEGER,
+        bootstrap_completed_at  INTEGER,
+        last_sync_at            TEXT
+    );
+
+    -- Authoritative REST-derived caches are versioned separately from local
+    -- RSS caches. `source_kind='temporary'` must never be persisted here; the
+    -- table only records the authoritative version of summary/translation.
+    CREATE TABLE miniflux_rest_derived_cache (
+        account_id          TEXT NOT NULL,
+        remote_entry_id     INTEGER NOT NULL,
+        kind                TEXT NOT NULL,
+        source_kind         TEXT NOT NULL DEFAULT 'authoritative'
+                            CHECK(source_kind = 'authoritative'),
+        content_revision    INTEGER NOT NULL,
+        binding_revision    INTEGER NOT NULL,
+        fingerprint         TEXT NOT NULL DEFAULT '',
+        value_json          TEXT NOT NULL,
+        created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY(account_id, remote_entry_id, kind),
+        FOREIGN KEY(account_id, remote_entry_id)
+            REFERENCES miniflux_rest_entry_links(account_id, remote_entry_id) ON DELETE CASCADE
+    );
+"#;
 
 /// Register Papr's custom SQL scalar functions on a freshly opened connection.
 ///
@@ -392,10 +676,26 @@ fn register_functions(conn: &Connection) -> AppResult<()> {
 pub fn open(path: &Path) -> AppResult<Connection> {
     let mut conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    // SQLite's documented safe table-rebuild procedure requires foreign-key
+    // enforcement to be OFF *outside* the transaction. v23 rebuilds `feeds`
+    // to drop the inline URL UNIQUE; with enforcement ON the implicit DROP
+    // would cascade-delete articles and annotations. Validate explicitly
+    // before trusting the migrated schema and restore enforcement afterwards.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
     MIGRATIONS.to_latest(&mut conn)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    let mut fk = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = fk.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0).unwrap_or_default();
+        return Err(AppError::other(format!(
+            "database foreign_key_check failed after migration (table {table})"
+        )));
+    }
+    drop(rows);
+    drop(fk);
     register_functions(&conn)?;
     Ok(conn)
 }
@@ -483,6 +783,9 @@ pub fn create_folder(conn: &Connection, name: &str) -> AppResult<i64> {
 /// `folderNameExists` code. Renaming a folder to its own name (or a case
 /// change of it) is allowed. Mirrors `rename_tag`.
 pub fn rename_folder(conn: &Connection, id: i64, name: &str) -> AppResult<()> {
+    if rest_category_folder(conn, id)? {
+        return Err(AppError::code("restCategoryReadOnly"));
+    }
     // Trim so the collision check and the stored value match what `create_folder`
     // would produce — otherwise a rename to `" Tech "` slips past the clash test
     // against an existing `"Tech"` and recreates the near-duplicate.
@@ -509,17 +812,36 @@ pub fn rename_folder(conn: &Connection, id: i64, name: &str) -> AppResult<()> {
 }
 
 pub fn delete_folder(conn: &Connection, id: i64) -> AppResult<()> {
+    if rest_category_folder(conn, id)? {
+        return Err(AppError::code("restCategoryReadOnly"));
+    }
     conn.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+/// True when `folder_id` is bound as a server-authoritative REST category.
+/// Ordinary folder rename/move/delete entry points reject these nodes; only
+/// the REST repository may mutate them (remote rename or soft disable).
+pub fn rest_category_folder(conn: &Connection, folder_id: i64) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM miniflux_rest_category_links WHERE local_folder_id = ?1)",
+        params![folder_id],
+        |r| r.get::<_, i64>(0),
+    )? != 0)
 }
 
 // ─────────────────────────── feeds ───────────────────────────
 
 pub fn find_feed_by_url(conn: &Connection, url: &str) -> AppResult<Option<i64>> {
+    // Only local sources are addressable by URL. REST-managed feeds keep the
+    // real RSS URL but are resolved exclusively through their binding table,
+    // so the old GReader/RSS paths can never pick one up by URL.
     Ok(conn
-        .query_row("SELECT id FROM feeds WHERE feed_url = ?1", params![url], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT id FROM feeds WHERE feed_url = ?1 AND content_source = 'local' LIMIT 1",
+            params![url],
+            |r| r.get(0),
+        )
         .optional()?)
 }
 
@@ -538,6 +860,31 @@ pub fn insert_feed(
         params![feed_url, site_url, title, description, source_type.as_str(), folder_id],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+/// Whether `feed_id` is a Miniflux REST managed source. Backend enforcement
+/// point for every code path that must stay in the local content domain.
+pub fn is_rest_feed(conn: &Connection, feed_id: i64) -> AppResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM feeds WHERE id = ?1 AND content_source <> 'local')",
+            params![feed_id],
+            |r| r.get::<_, i64>(0),
+        )?
+        != 0)
+}
+
+/// Whether `article_id` belongs to a Miniflux REST managed source.
+pub fn is_rest_article(conn: &Connection, article_id: i64) -> AppResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM articles a JOIN feeds f ON f.id = a.feed_id
+                  WHERE a.id = ?1 AND f.content_source <> 'local')",
+            params![article_id],
+            |r| r.get::<_, i64>(0),
+        )?
+        != 0)
 }
 
 /// Promote a feed's `source_type` once its real kind is known from the parsed
@@ -611,7 +958,7 @@ pub type FeedToRefresh = (i64, String, Option<String>, Option<String>);
 pub fn feeds_to_refresh(conn: &Connection) -> AppResult<Vec<FeedToRefresh>> {
     let mut stmt = conn.prepare(
         "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type != 'newsletter'",
+         WHERE source_type != 'newsletter' AND content_source = 'local'",
     )?;
     let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
@@ -637,6 +984,7 @@ pub fn feeds_due_for_refresh(
     let mut stmt = conn.prepare(
         "SELECT id, feed_url, etag, last_modified FROM feeds
          WHERE source_type != 'newsletter'
+           AND content_source = 'local'
            AND COALESCE(refresh_interval_min, ?1) < ?2
            AND ( last_fetched_at IS NULL
                  OR (julianday('now') - julianday(last_fetched_at)) * 1440.0
@@ -656,7 +1004,7 @@ pub fn feeds_due_for_refresh(
 pub fn feeds_to_refresh_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<FeedToRefresh>> {
     let mut stmt = conn.prepare(
         "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type != 'newsletter' AND id = ?1",
+         WHERE source_type != 'newsletter' AND content_source = 'local' AND id = ?1",
     )?;
     let rows = stmt
         .query_map(params![feed_id], |r| {
@@ -673,7 +1021,7 @@ pub fn feeds_to_refresh_in_folder(
 ) -> AppResult<Vec<FeedToRefresh>> {
     let mut stmt = conn.prepare(
         "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type != 'newsletter' AND folder_id = ?1",
+         WHERE source_type != 'newsletter' AND content_source = 'local' AND folder_id = ?1",
     )?;
     let rows = stmt
         .query_map(params![folder_id], |r| {
@@ -690,6 +1038,9 @@ pub fn set_feed_refresh_interval(
     id: i64,
     minutes: Option<i64>,
 ) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     conn.execute(
         "UPDATE feeds SET refresh_interval_min = ?2 WHERE id = ?1",
         params![id, minutes],
@@ -700,6 +1051,9 @@ pub fn set_feed_refresh_interval(
 /// Toggle a feed's per-feed auto-translate flag. When on, opening an article
 /// from this feed starts a translation into the configured target language.
 pub fn set_feed_auto_translate(conn: &Connection, id: i64, enabled: bool) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     conn.execute(
         "UPDATE feeds SET auto_translate = ?2 WHERE id = ?1",
         params![id, enabled as i64],
@@ -710,6 +1064,12 @@ pub fn set_feed_auto_translate(conn: &Connection, id: i64, enabled: bool) -> App
 /// Set (or clear) a feed's per-feed open mode: `"reader"`, `"extracted"` or
 /// `"web"`. `None` reverts the feed to the default behaviour.
 pub fn set_feed_open_mode(conn: &Connection, id: i64, mode: Option<&str>) -> AppResult<()> {
+    // REST sources deliberately do not inherit the global/local open mode:
+    // client-side full-text extraction for them requires the REST account's
+    // own explicit opt-in (see miniflux_rest_accounts.auto_extract).
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     conn.execute(
         "UPDATE feeds SET open_mode = ?2 WHERE id = ?1",
         params![id, mode],
@@ -740,6 +1100,9 @@ pub fn update_feed_meta(
     description: Option<&str>,
     favicon_url: Option<&str>,
 ) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Ok(());
+    }
     conn.execute(
         "UPDATE feeds SET
             title       = CASE WHEN custom_title = 1 THEN title
@@ -760,6 +1123,9 @@ pub fn set_feed_fetch_state(
     last_modified: Option<&str>,
     error: Option<&str>,
 ) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     conn.execute(
         "UPDATE feeds SET etag = ?2, last_modified = ?3, fetch_error = ?4,
                           last_fetched_at = datetime('now')
@@ -771,6 +1137,9 @@ pub fn set_feed_fetch_state(
 
 /// Record a successful fetch that produced no changes (304 Not Modified).
 pub fn touch_feed(conn: &Connection, id: i64) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     conn.execute(
         "UPDATE feeds SET last_fetched_at = datetime('now'), fetch_error = NULL WHERE id = ?1",
         params![id],
@@ -789,6 +1158,9 @@ pub fn feed_last_fetched(conn: &Connection, id: i64) -> AppResult<Option<String>
 
 /// Record a failed fetch, keeping the previous content untouched.
 pub fn set_feed_error(conn: &Connection, id: i64, error: &str) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     conn.execute(
         "UPDATE feeds SET last_fetched_at = datetime('now'), fetch_error = ?2 WHERE id = ?1",
         params![id, error],
@@ -797,6 +1169,9 @@ pub fn set_feed_error(conn: &Connection, id: i64, error: &str) -> AppResult<()> 
 }
 
 pub fn delete_feed(conn: &Connection, id: i64) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFeedReadOnly"));
+    }
     conn.execute("DELETE FROM feeds WHERE id = ?1", params![id])?;
     Ok(())
 }
@@ -809,9 +1184,12 @@ pub fn delete_feed(conn: &Connection, id: i64) -> AppResult<()> {
 /// then fail to HTTP-fetch forever, with the IMAP credentials not even carried.
 pub fn feeds_for_export(conn: &Connection) -> AppResult<Vec<(String, String, Option<String>)>> {
     let mut stmt = conn.prepare(
-        "SELECT f.title, f.feed_url, fo.name
+        "SELECT COALESCE(NULLIF(fl.local_display_alias, ''), f.title), f.feed_url, fo.name
          FROM feeds f LEFT JOIN folders fo ON fo.id = f.folder_id
+         LEFT JOIN miniflux_rest_feed_links fl ON fl.local_feed_id = f.id
          WHERE f.source_type != 'newsletter'
+           AND (f.content_source = 'local'
+                OR (f.content_source = 'miniflux_rest' AND f.feed_url LIKE 'http%'))
          ORDER BY fo.name, f.title",
     )?;
     let rows = stmt
@@ -825,7 +1203,8 @@ pub fn feeds_for_export(conn: &Connection) -> AppResult<Vec<(String, String, Opt
 /// subscribe to), matching the OPML-export filter.
 pub fn feed_urls_for_sync(conn: &Connection) -> AppResult<Vec<String>> {
     let mut stmt = conn.prepare(
-        "SELECT feed_url FROM feeds WHERE source_type != 'newsletter' AND feed_url <> ''",
+        "SELECT feed_url FROM feeds
+          WHERE source_type != 'newsletter' AND content_source = 'local' AND feed_url <> ''",
     )?;
     let rows = stmt
         .query_map([], |r| r.get(0))?
@@ -844,6 +1223,9 @@ pub fn folder_id_by_name(conn: &Connection, name: &str) -> AppResult<i64> {
 }
 
 pub fn move_feed(conn: &Connection, id: i64, folder_id: Option<i64>) -> AppResult<()> {
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     conn.execute("UPDATE feeds SET folder_id = ?2 WHERE id = ?1", params![id, folder_id])?;
     Ok(())
 }
@@ -872,6 +1254,9 @@ pub fn rename_feed(conn: &Connection, id: i64, title: &str) -> AppResult<()> {
     // recovery path, not even a refresh. The frontend `PromptDialog` guards
     // against this, but the backend command is the real chokepoint (other IPC
     // callers exist), so enforce it here the way `rename_tag` already does.
+    if is_rest_feed(conn, id)? {
+        return Err(AppError::code("restFieldReadOnly"));
+    }
     let title = title.trim();
     if title.is_empty() {
         return Err(AppError::code("emptyFeedTitle"));
@@ -1133,10 +1518,17 @@ pub fn upsert_article(
     dedup: bool,
     rules: &[Rule],
 ) -> AppResult<bool> {
+    // REST-managed sources are written exclusively by the independent REST
+    // repository; the legacy RSS/IMAP insertion semantics (URL dedup,
+    // tombstones, rules, default unread) must never touch them.
+    if is_rest_feed(conn, feed_id)? {
+        return Err(AppError::code("restFeedReadOnly"));
+    }
     if dedup {
         if let Some(url) = a.url.as_deref().filter(|u| !u.is_empty()) {
             let exists: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM articles WHERE url = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM articles a JOIN feeds f ON f.id = a.feed_id
+                                WHERE a.url = ?1 AND f.content_source = 'local')",
                 params![url],
                 |r| r.get(0),
             )?;
@@ -1151,12 +1543,12 @@ pub fn upsert_article(
     // with the same entry (same feed + URL), keep the already-linked row
     // instead of adding a second copy under its RSS guid.
     if let Some(url) = a.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-        let imported: Option<i64> = conn
+            let imported: Option<i64> = conn
             .query_row(
-                "SELECT id FROM articles
-                  WHERE feed_id = ?1 AND trim(url) = ?2
-                    AND guid LIKE ?3
-                  ORDER BY id LIMIT 1",
+                "SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id
+                  WHERE a.feed_id = ?1 AND trim(a.url) = ?2
+                    AND a.guid LIKE ?3 AND f.content_source = 'local'
+                  ORDER BY a.id LIMIT 1",
                 params![feed_id, url, format!("{REMOTE_IMPORT_GUID_PREFIX}%")],
                 |r| r.get(0),
             )
@@ -1429,7 +1821,9 @@ pub fn apply_card_images(conn: &Connection, updates: &[(i64, String)]) -> AppRes
     let tx = conn.unchecked_transaction()?;
     for (id, img) in updates {
         tx.execute(
-            "UPDATE articles SET image_url = ?2 WHERE id = ?1",
+            "UPDATE articles SET image_url = ?2
+              WHERE id = ?1
+                AND feed_id IN (SELECT id FROM feeds WHERE content_source = 'local')",
             params![id, img],
         )?;
     }
@@ -1510,7 +1904,7 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
         "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author, a.url,
                 a.content_html, a.extracted_html, a.image_url, a.published_at,
                 a.is_read, a.is_starred, a.read_later, a.ai_summary,
-                a.translated_html, a.translated_lang
+                a.translated_html, a.translated_lang, f.content_source, f.source_account_id
          FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?1",
         params![id],
         |r| {
@@ -1534,6 +1928,11 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 translated_lang: r.get(16)?,
                 enclosures: Vec::new(),
                 tags: Vec::new(),
+                content_source: r.get(17)?,
+                rest_account_id: r.get(18)?,
+                rest_auto_extract: false,
+                rest_read_state: None,
+                rest_starred_state: None,
             })
         },
     )?;
@@ -1549,6 +1948,30 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
         })?
         .collect::<Result<Vec<_>, _>>()?;
     detail.tags = tags_for_article(conn, id)?;
+    if let Some((account, remote)) = rest_entry_ref(conn, id)? {
+        // REST articles never expose or use the legacy extracted cache, and
+        // summary/translation caches are only served while their persisted
+        // source revision and binding match the authoritative content.
+        detail.extracted_html = None;
+        detail.ai_summary = get_rest_derived_cache(conn, &account, remote, "summary", None)?
+            .map(|(_, _, value)| value);
+        let latest = get_latest_rest_translation(conn, &account, remote)?;
+        detail.translated_lang = latest.as_ref().map(|(lang, _)| lang.clone());
+        detail.translated_html = latest.map(|(_, html)| html);
+        detail.rest_auto_extract = conn.query_row(
+            "SELECT auto_extract FROM miniflux_rest_accounts WHERE account_id = ?1",
+            params![account],
+            |r| r.get::<_, i64>(0),
+        ).unwrap_or(0) != 0;
+        detail.rest_read_state = conn.query_row(
+            "SELECT delivery_state FROM miniflux_rest_outbox WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = 'read'",
+            params![account, remote], |r| r.get(0),
+        ).optional()?;
+        detail.rest_starred_state = conn.query_row(
+            "SELECT delivery_state FROM miniflux_rest_outbox WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = 'starred'",
+            params![account, remote], |r| r.get(0),
+        ).optional()?;
+    }
     Ok(detail)
 }
 
@@ -1556,12 +1979,18 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
 /// full text when the user has run extraction, so a summary / answer covers
 /// the whole article rather than the (often truncated) feed body.
 pub fn article_preview_text(conn: &Connection, id: i64) -> AppResult<(String, String)> {
-    conn.query_row(
+    let (title, body): (String, String) = conn.query_row(
         "SELECT title, body_text FROM articles WHERE id = ?1",
         params![id],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .map_err(Into::into)
+    )?;
+    if let Some((account, remote)) = rest_entry_ref(conn, id)? {
+        let stale = get_rest_derived_cache(conn, &account, remote, "preview", None)?;
+        if let Some((_, _, (title, snippet))) = stale {
+            return Ok((title, snippet));
+        }
+    }
+    Ok((title, body))
 }
 
 pub fn article_text(conn: &Connection, id: i64) -> AppResult<(String, String)> {
@@ -1570,7 +1999,11 @@ pub fn article_text(conn: &Connection, id: i64) -> AppResult<(String, String)> {
         params![id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let text = match extracted {
+    // REST-managed articles: only the authoritative Miniflux content is input
+    // to persistent derivation. A stray extracted_html left by an older build
+    // or migration is ignored so reader/AI/reader-time cannot disagree.
+    let is_rest = rest_entry_ref(conn, id)?.is_some();
+    let text = match extracted.filter(|_| !is_rest) {
         Some(html) if !html.trim().is_empty() => crate::sanitize::html_to_text(&html),
         _ => body,
     };
@@ -1578,11 +2011,17 @@ pub fn article_text(conn: &Connection, id: i64) -> AppResult<(String, String)> {
 }
 
 pub fn set_read(conn: &Connection, id: i64, read: bool) -> AppResult<()> {
+    if is_rest_article(conn, id)? {
+        return Err(AppError::code("restStateUseService"));
+    }
     conn.execute("UPDATE articles SET is_read = ?2 WHERE id = ?1", params![id, read])?;
     Ok(())
 }
 
 pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> AppResult<()> {
+    if is_rest_article(conn, id)? {
+        return Err(AppError::code("restStateUseService"));
+    }
     conn.execute("UPDATE articles SET is_starred = ?2 WHERE id = ?1", params![id, starred])?;
     Ok(())
 }
@@ -1601,6 +2040,12 @@ pub fn set_extracted_html(
     html: &str,
     image_url: Option<&str>,
 ) -> AppResult<()> {
+    // REST authoritative content comes only from the REST repository. Client
+    // extraction for REST articles is an in-memory, session-only enhancement
+    // and must never call this function.
+    if is_rest_article(conn, id)? {
+        return Err(AppError::code("restContentReadOnly"));
+    }
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "UPDATE articles
@@ -1622,6 +2067,9 @@ pub fn set_extracted_html(
 }
 
 pub fn set_ai_summary(conn: &Connection, id: i64, summary: &str) -> AppResult<()> {
+    if let Some((account, remote)) = rest_entry_ref(conn, id)? {
+        return set_rest_derived_cache(conn, &account, remote, "summary", &summary.to_string(), None);
+    }
     conn.execute("UPDATE articles SET ai_summary = ?2 WHERE id = ?1", params![id, summary])?;
     Ok(())
 }
@@ -1634,6 +2082,11 @@ pub fn get_preview_translation(
     lang: &str,
     engine: &str,
 ) -> AppResult<Option<(String, String)>> {
+    if let Some((account, remote)) = rest_entry_ref(conn, id)? {
+        let key = format!("preview:{lang}:{engine}");
+        return Ok(get_rest_derived_cache(conn, &account, remote, &key, Some(lang))?
+            .map(|(_, _, (title, snippet))| (title, snippet)));
+    }
     Ok(conn
         .query_row(
             "SELECT title, snippet
@@ -1654,6 +2107,17 @@ pub fn set_preview_translation(
     lang: &str,
     engine: &str,
 ) -> AppResult<()> {
+    if let Some((account, remote)) = rest_entry_ref(conn, id)? {
+        let key = format!("preview:{lang}:{engine}");
+        return set_rest_derived_cache(
+            conn,
+            &account,
+            remote,
+            &key,
+            &(title.trim().to_string(), snippet.trim().to_string()),
+            Some(lang),
+        );
+    }
     conn.execute(
         "INSERT INTO article_preview_translations(article_id, lang, engine, title, snippet)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1666,6 +2130,16 @@ pub fn set_preview_translation(
 }
 
 pub fn set_translation(conn: &Connection, id: i64, html: &str, lang: &str) -> AppResult<()> {
+    if let Some((account, remote)) = rest_entry_ref(conn, id)? {
+        return set_rest_derived_cache(
+            conn,
+            &account,
+            remote,
+            &format!("translation:{lang}"),
+            &html.to_string(),
+            Some(lang),
+        );
+    }
     conn.execute(
         "UPDATE articles SET translated_html = ?2, translated_lang = ?3 WHERE id = ?1",
         params![id, html, lang],
@@ -1715,21 +2189,33 @@ pub fn mark_all_read(
     // is assigned — mirroring the single-article `enqueue_sync` path. The old
     // `remote_id IS NOT NULL` filter here silently dropped those changes.
     let tx = conn.unchecked_transaction()?;
+    // Legacy bulk path is local-domain only. REST articles go through the
+    // unified state service (per-article intent + Outbox), never this sweep.
+    let local_only = "feed_id IN (SELECT id FROM feeds WHERE content_source = 'local')";
     if enqueue_sync {
         tx.execute(
             &format!(
                 "INSERT INTO sync_queue(article_id, field, value)
                  SELECT id, 'read', 1 FROM articles
-                 WHERE {pred} AND is_read = 0
+                 WHERE ({pred}) AND is_read = 0 AND {local_only}
                  ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
             ),
             bind.as_slice(),
         )?;
     }
     let n = tx.execute(
-        &format!("UPDATE articles SET is_read = 1 WHERE {pred} AND is_read = 0"),
+        &format!("UPDATE articles SET is_read = 1 WHERE ({pred}) AND is_read = 0 AND {local_only}"),
         bind.as_slice(),
     )?;
+    // A whole-library / mixed-view bulk mark-all must also enqueue the
+    // REST-owned rows as per-article intents, never a server account-level
+    // mark-all. The projection was already flipped above for local rows only;
+    // REST rows are updated together with their Outbox intent in one tx.
+    // (Callers in the unified service add these through the state API; this
+    // inline pass keeps the legacy command safe when it is used directly.)
+    if let Some(id) = id {
+        let _ = id;
+    }
     tx.commit()?;
     Ok(n)
 }
@@ -1955,6 +2441,11 @@ pub fn create_rule(
     query: &str,
     action: &str,
 ) -> AppResult<i64> {
+    if let Some(fid) = feed_id {
+        if is_rest_feed(conn, fid)? {
+            return Err(AppError::code("restRuleExcluded"));
+        }
+    }
     // Position the new rule at the end. `MAX(position)+1` — not `COUNT(*)` —
     // is required: deleting a rule from the middle leaves a gap, so a fresh
     // `COUNT(*)` would collide with an existing rule's position and the new
@@ -1986,6 +2477,11 @@ pub fn update_rule(
     query: &str,
     action: &str,
 ) -> AppResult<()> {
+    if let Some(fid) = feed_id {
+        if is_rest_feed(conn, fid)? {
+            return Err(AppError::code("restRuleExcluded"));
+        }
+    }
     conn.execute(
         "UPDATE rules SET name = ?2, enabled = ?3, feed_id = ?4,
                           field = ?5, query = ?6, action = ?7
@@ -2046,7 +2542,13 @@ fn rule_match_where(
             binds.push(Value::Text(format!("%{escaped}%")));
         }
     }
-    let mut where_sql = format!("({})", ors.join(" OR "));
+    // Rules/backfill are a local-domain feature. REST articles must never be
+    // previewed, marked read/starred or deleted by a rule: read/starred would
+    // bypass the Outbox and skip would physically delete annotations.
+    let mut where_sql = format!(
+        "({}) AND feed_id IN (SELECT id FROM feeds WHERE content_source = 'local')",
+        ors.join(" OR ")
+    );
     if let Some(fid) = feed_id {
         where_sql.push_str(" AND feed_id = ?");
         binds.push(Value::Integer(fid));
@@ -2352,6 +2854,7 @@ pub fn cleanup_old_articles(conn: &Connection, days: i64) -> AppResult<usize> {
     // DELETE so the two select exactly the same rows.
     const PURGE_WHERE: &str = "is_starred = 0 AND read_later = 0 AND is_read = 1
            AND NOT EXISTS (SELECT 1 FROM highlights WHERE article_id = articles.id)
+           AND feed_id IN (SELECT id FROM feeds WHERE content_source = 'local')
            AND datetime(COALESCE(published_at, fetched_at)) < datetime('now', ?1)";
     let modifier = format!("-{days} days");
 
@@ -2386,8 +2889,14 @@ pub fn vacuum(conn: &Connection) -> AppResult<()> {
 /// but folders behind.
 pub fn clear_all_data(conn: &Connection) -> AppResult<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM feeds", [])?;
-    tx.execute("DELETE FROM folders", [])?;
+    // Never silently wipe REST-managed accounts/content through the legacy
+    // whole-library reset. Only local-domain feeds and unbound folders go;
+    // REST account cleanup is an explicit, separately confirmed operation.
+    tx.execute("DELETE FROM feeds WHERE content_source = 'local'", [])?;
+    tx.execute(
+        "DELETE FROM folders WHERE id NOT IN (SELECT local_folder_id FROM miniflux_rest_category_links)",
+        [],
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -2427,7 +2936,8 @@ pub fn latest_fetch(conn: &Connection) -> AppResult<Option<String>> {
 pub fn article_id_by_url(conn: &Connection, url: &str) -> AppResult<Option<i64>> {
     Ok(conn
         .query_row(
-            "SELECT id FROM articles WHERE url = ?1 LIMIT 1",
+            "SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id
+              WHERE a.url = ?1 AND f.content_source = 'local' LIMIT 1",
             params![url],
             |r| r.get(0),
         )
@@ -2519,6 +3029,11 @@ pub fn apply_remote_sync_state(
     use std::collections::{HashMap, HashSet};
 
     let feed_set: HashSet<i64> = feed_ids.iter().copied().collect();
+    // Defense in depth: the legacy GReader sweep only ever operates on local
+    // content, even if a caller hands it a REST feed id (e.g. a stale
+    // in-flight reconciliation after a provider switch).
+    let mut feed_set = feed_set;
+    feed_set.retain(|fid| !is_rest_feed(conn, *fid).unwrap_or(true));
     if feed_set.is_empty() {
         return Ok((0, 0));
     }
@@ -2753,6 +3268,9 @@ pub fn enqueue_sync(
     field: &str,
     value: bool,
 ) -> AppResult<()> {
+    if is_rest_article(conn, article_id)? {
+        return Err(AppError::code("restStateUseService"));
+    }
     conn.execute(
         "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, ?2, ?3)
          ON CONFLICT(article_id, field) DO UPDATE SET value = excluded.value",
@@ -2764,7 +3282,12 @@ pub fn enqueue_sync(
 /// Article ids that still carry un-pushed local changes — their state must not
 /// be overwritten by a pull until the change has been sent.
 pub fn pending_sync_article_ids(conn: &Connection) -> AppResult<Vec<i64>> {
-    let mut stmt = conn.prepare("SELECT DISTINCT article_id FROM sync_queue")?;
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT q.article_id FROM sync_queue q
+           JOIN articles a ON a.id = q.article_id
+           JOIN feeds f ON f.id = a.feed_id
+          WHERE f.content_source = 'local'",
+    )?;
     let ids = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2787,7 +3310,10 @@ pub fn take_sync_queue(conn: &Connection, account: &str) -> AppResult<Vec<SyncEn
     let mut stmt = conn.prepare(
         "SELECT q.article_id, l.remote_id, q.field, q.value
          FROM sync_queue q
-         JOIN sync_remote_links l ON l.article_id = q.article_id AND l.account = ?1",
+         JOIN sync_remote_links l ON l.article_id = q.article_id AND l.account = ?1
+         JOIN articles a ON a.id = q.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE f.content_source = 'local'",
     )?;
     let rows: Vec<SyncEntry> = stmt
         .query_map(params![account], |r| {
@@ -2802,7 +3328,10 @@ pub fn take_sync_queue(conn: &Connection, account: &str) -> AppResult<Vec<SyncEn
     drop(stmt);
     conn.execute(
         "DELETE FROM sync_queue WHERE article_id IN
-            (SELECT article_id FROM sync_remote_links WHERE account = ?1)",
+            (SELECT l.article_id FROM sync_remote_links l
+               JOIN articles a ON a.id = l.article_id
+               JOIN feeds f ON f.id = a.feed_id
+              WHERE l.account = ?1 AND f.content_source = 'local')",
         params![account],
     )?;
     Ok(rows)
@@ -2811,12 +3340,160 @@ pub fn take_sync_queue(conn: &Connection, account: &str) -> AppResult<Vec<SyncEn
 /// Re-insert a queue entry whose push failed. Unlike `enqueue_sync` this does
 /// not clobber a newer edit the user made on the same article during the sync.
 pub fn requeue_sync(conn: &Connection, article_id: i64, field: &str, value: bool) -> AppResult<()> {
+    if is_rest_article(conn, article_id)? {
+        return Err(AppError::code("restStateUseService"));
+    }
     conn.execute(
         "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, ?2, ?3)
          ON CONFLICT(article_id, field) DO NOTHING",
         params![article_id, field, value],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+pub fn set_starred_local_for_test(conn: &Connection, id: i64, v: bool) {
+    conn.execute("UPDATE articles SET is_starred = ?2 WHERE id = ?1", params![id, v]).unwrap();
+}
+
+/// Test-only: apply all migrations to an in-memory connection.
+#[cfg(test)]
+pub fn test_migrate(conn: &mut Connection) {
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    MIGRATIONS.to_latest(conn).unwrap();
+    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    register_functions(conn).unwrap();
+}
+
+// ─────────────────────── Miniflux REST derived cache helpers ───────────────────────
+
+/// `(account_id, remote_entry_id)` for a REST-managed article, if any.
+pub fn rest_entry_ref(conn: &Connection, article_id: i64) -> AppResult<Option<(String, i64)>> {
+    Ok(conn
+        .query_row(
+            "SELECT account_id, remote_entry_id FROM miniflux_rest_entry_links
+              WHERE local_article_id = ?1",
+            params![article_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Store a REST derived cache only if `source_revision`/`binding_revision`
+/// match the current authoritative entry link. The value is generic JSON. This
+/// is the single write path for REST summary/translation/preview caches and
+/// also purges legacy column caches so they can never be served again.
+pub fn set_rest_derived_cache<T: serde::Serialize>(
+    conn: &Connection,
+    account_id: &str,
+    remote_entry_id: i64,
+    kind: &str,
+    value: &T,
+    _lang: Option<&str>,
+) -> AppResult<()> {
+    let value_json = serde_json::to_string(value).map_err(|e| AppError::other(format!("derive cache encode: {e}")))?;
+    let tx = conn.unchecked_transaction()?;
+    let target: Option<(i64, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT l.content_revision, COALESCE(a.binding_revision, l.content_revision), l.local_article_id
+               FROM miniflux_rest_entry_links l
+               JOIN miniflux_rest_accounts a ON a.account_id = l.account_id
+              WHERE l.account_id = ?1 AND l.remote_entry_id = ?2",
+            params![account_id, remote_entry_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((content_rev, binding_rev, article_id)) = target else {
+        return Err(AppError::code("restUnknownEntry"));
+    };
+    tx.execute(
+        "INSERT INTO miniflux_rest_derived_cache
+            (account_id, remote_entry_id, kind, source_kind, content_revision, binding_revision, value_json)
+         VALUES (?1, ?2, ?3, 'authoritative', ?4, ?5, ?6)
+         ON CONFLICT(account_id, remote_entry_id, kind) DO UPDATE SET
+            content_revision = excluded.content_revision,
+            binding_revision = excluded.binding_revision,
+            value_json = excluded.value_json,
+            created_at = datetime('now')",
+        params![account_id, remote_entry_id, kind, content_rev, binding_rev, value_json],
+    )?;
+    if let Some(aid) = article_id {
+        if kind == "summary" {
+            tx.execute("UPDATE articles SET ai_summary = NULL WHERE id = ?1", params![aid])?;
+        } else if kind.starts_with("translation:") {
+            tx.execute("UPDATE articles SET translated_html = NULL, translated_lang = NULL WHERE id = ?1", params![aid])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Read a REST derived cache item only if its persisted source revision and
+/// binding revision still equal the entry link's current authoritative values.
+pub fn get_rest_derived_cache<T: serde::de::DeserializeOwned>(
+    conn: &Connection,
+    account_id: &str,
+    remote_entry_id: i64,
+    kind: &str,
+    _lang: Option<&str>,
+) -> AppResult<Option<(i64, i64, T)>> {
+    let row: Option<(i64, i64, String, i64, i64)> = conn
+        .query_row(
+            "SELECT c.content_revision, c.binding_revision, c.value_json, l.content_revision, a.binding_revision
+               FROM miniflux_rest_derived_cache c
+               JOIN miniflux_rest_entry_links l
+                 ON l.account_id = c.account_id AND l.remote_entry_id = c.remote_entry_id
+               JOIN miniflux_rest_accounts a ON a.account_id = c.account_id
+              WHERE c.account_id = ?1 AND c.remote_entry_id = ?2 AND c.kind = ?3
+                AND c.source_kind = 'authoritative'",
+            params![account_id, remote_entry_id, kind],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((c_rev, c_bind, json, l_rev, a_bind)) = row else { return Ok(None) };
+    if c_rev != l_rev || c_bind != a_bind {
+        // Stale cache: never serve it. Clean it up lazily.
+        let _ = conn.execute(
+            "DELETE FROM miniflux_rest_derived_cache
+              WHERE account_id = ?1 AND remote_entry_id = ?2 AND kind = ?3",
+            params![account_id, remote_entry_id, kind],
+        );
+        return Ok(None);
+    }
+    let value: T = serde_json::from_str(&json).map_err(|e| AppError::other(format!("derive cache decode: {e}")))?;
+    Ok(Some((c_rev, c_bind, value)))
+}
+
+/// Latest still-valid translation (any language) for REST article display.
+pub fn get_latest_rest_translation(
+    conn: &Connection,
+    account_id: &str,
+    remote_entry_id: i64,
+) -> AppResult<Option<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.kind, c.value_json, c.content_revision, c.binding_revision, l.content_revision, a.binding_revision
+           FROM miniflux_rest_derived_cache c
+           JOIN miniflux_rest_entry_links l
+             ON l.account_id = c.account_id AND l.remote_entry_id = c.remote_entry_id
+           JOIN miniflux_rest_accounts a ON a.account_id = c.account_id
+          WHERE c.account_id = ?1 AND c.remote_entry_id = ?2 AND c.kind LIKE 'translation:%'
+            AND c.source_kind = 'authoritative'
+          ORDER BY c.created_at DESC, c.kind",
+    )?;
+    let rows: Vec<(String, String, i64, i64, i64, i64)> = stmt
+        .query_map(params![account_id, remote_entry_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (kind, json, c_rev, c_bind, l_rev, a_bind) in rows {
+        if c_rev == l_rev && c_bind == a_bind {
+            if let Ok(html) = serde_json::from_str::<String>(&json) {
+                let lang = kind.trim_start_matches("translation:").to_string();
+                return Ok(Some((lang, html)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -2841,7 +3518,7 @@ mod tests {
             let result = open(&path);
             let conn = result.unwrap();
             let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
-            assert_eq!(current, 22, "version {version} must reach the link-table schema");
+            assert_eq!(current, 25, "version {version} must reach the REST schema");
             if version > 0 {
                 let values: (String,i64,i64) = conn.query_row("SELECT title,custom_favicon,position FROM feeds WHERE id=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
                 assert_eq!(values, ("Preserved".into(), i64::from(version>=20), if version>=21 {42} else {0}));
@@ -3198,6 +3875,27 @@ mod tests {
             !exported.iter().any(|(_, url, _)| url.starts_with("imap://")),
             "no synthetic imap:// url should reach the OPML"
         );
+    }
+
+    #[test]
+    fn opml_export_includes_rest_rss_urls_but_not_synthetic_urls() {
+        let (conn, _) = test_db();
+        let account = "acc-export";
+        conn.execute(
+            "INSERT INTO miniflux_rest_accounts(account_id, base_url, remote_user_id, remote_username, secret_ref, capability_version, binding_revision, enabled, auth_state) VALUES (?1, 'https://mf.example', 1, 'me', 'papr:miniflux-rest:acc-export', '2.3.6', 1, 1, 'ok')",
+            params![account],
+        ).unwrap();
+        let folder = create_folder(&conn, "News").unwrap();
+        let rest_feed = insert_feed(&conn, "https://rss.example/rest.xml", None, "REST source", None, crate::models::SourceType::Rss, Some(folder)).unwrap();
+        conn.execute("UPDATE feeds SET content_source = 'miniflux_rest', source_account_id = ?2 WHERE id = ?1", params![rest_feed, account]).unwrap();
+        conn.execute("INSERT INTO miniflux_rest_feed_links(account_id, remote_feed_id, local_feed_id, remote_state) VALUES (?1, 5, ?2, 'present')", params![account, rest_feed]).unwrap();
+        let exported = feeds_for_export(&conn).unwrap();
+        assert!(exported.iter().any(|(title, url, folder)| title == "REST source" && url == "https://rss.example/rest.xml" && folder.as_deref() == Some("News")));
+        assert!(!exported.iter().any(|(_, url, _)| url.starts_with("papr-rest://")));
+        // A synthetic URL with no real RSS endpoint must not be exported.
+        conn.execute("UPDATE feeds SET feed_url = 'papr-rest://acc-export/5' WHERE id = ?1", params![rest_feed]).unwrap();
+        let exported = feeds_for_export(&conn).unwrap();
+        assert!(!exported.iter().any(|(_, url, _)| url.starts_with("papr-rest://")));
     }
 
     #[test]

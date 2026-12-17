@@ -11,10 +11,11 @@ mod toon;
 
 use clap::{Parser, Subcommand};
 use papr_core::db;
+use papr_core::miniflux_rest;
 use papr_core::ingestion::{fetch, parse, refresh};
 use papr_core::models::ArticleQuery;
 use papr_core::sync;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -197,6 +198,66 @@ enum Cmd {
     Sync {
         #[command(subcommand)]
         cmd: Option<SyncCmd>,
+    },
+    /// Miniflux REST provider (status / connect / disconnect / sync / reconcile / cleanup / flush).
+    #[command(name = "miniflux-rest")]
+    MinifluxRest {
+        #[command(subcommand)]
+        cmd: Option<RestCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RestCmd {
+    /// Show REST provider status and pending intents.
+    Status,
+    /// Connect via API token from secure prompt or PAPR_REST_TOKEN (never argv).
+    Connect {
+        #[arg(long)]
+        url: String,
+    },
+    /// Disconnect network sync while retaining offline content and pending intents.
+    Disconnect {
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Run structure, bootstrap/incremental, state reconciliation and outbox sync.
+    Sync {
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Run lightweight membership check (daily or on demand).
+    Reconcile {
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Flush pending outbox intents for the active account.
+    Flush {
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Show or change automatic scheduling (--on/--off/--interval).
+    AutoSync {
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        on: bool,
+        #[arg(long)]
+        off: bool,
+        #[arg(long, value_name = "MINUTES")]
+        interval: Option<i64>,
+    },
+    /// Refresh one REST-managed local feed id through the Miniflux API.
+    RefreshFeed {
+        #[arg(long, value_name = "LOCAL_FEED_ID")]
+        feed: i64,
+    },
+    /// Explicitly delete one REST account's local content and credential (requires --yes).
+    Cleanup {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -514,6 +575,7 @@ async fn run(cli: Cli) -> Result<String, AxiError> {
         Some(Cmd::Admin { cmd }) => cmd_admin(&path, cmd),
         Some(Cmd::Setup { .. }) => unreachable!("setup is dispatched before db_path"),
         Some(Cmd::Sync { cmd }) => cmd_sync(&path, cmd.unwrap_or(SyncCmd::Status)).await,
+        Some(Cmd::MinifluxRest { cmd }) => cmd_miniflux_rest(&path, cmd.unwrap_or(RestCmd::Status)).await,
     }
 }
 
@@ -861,10 +923,10 @@ fn cmd_mark(path: &Path, state: &str, ids: &[i64]) -> Result<String, AxiError> {
             }
         };
         let (already, result) = match state {
-            "read" => (current.is_read, db::set_read(&conn, id, true)),
-            "unread" => (!current.is_read, db::set_read(&conn, id, false)),
-            "star" => (current.is_starred, db::set_starred(&conn, id, true)),
-            "unstar" => (!current.is_starred, db::set_starred(&conn, id, false)),
+            "read" => (current.is_read, miniflux_rest::states::set_read(&conn, id, true).map(|_| ())),
+            "unread" => (!current.is_read, miniflux_rest::states::set_read(&conn, id, false).map(|_| ())),
+            "star" => (current.is_starred, miniflux_rest::states::set_starred(&conn, id, true).map(|_| ())),
+            "unstar" => (!current.is_starred, miniflux_rest::states::set_starred(&conn, id, false).map(|_| ())),
             "later" => (current.read_later, db::set_read_later(&conn, id, true)),
             "unlater" => (!current.read_later, db::set_read_later(&conn, id, false)),
             _ => unreachable!("clap restricts the state value"),
@@ -1073,6 +1135,8 @@ async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
             ok_line("sync: disconnected".into())
         }
         SyncCmd::Run => {
+            let rest_active = { let conn = dbm.lock().await; miniflux_rest::accounts::active_account(&conn).map_err(db_err)?.is_some() };
+            if rest_active { return Err(AxiError::runtime("restConflictLegacySync: an active Miniflux REST account exists; disable it before running legacy GReader sync")); }
             let connected = sync::connected_url(&dbm).await.map_err(db_err)?.is_some();
             if !connected {
                 let mut d = Doc::new();
@@ -1116,7 +1180,7 @@ fn cmd_mark_all(path: &Path, f: &FilterArgs) -> Result<String, AxiError> {
     ])?;
     let conn = open_rw(path)?;
     let query = filter_query(f);
-    let n = db::mark_all_read(&conn, &query, true).map_err(db_err)?;
+    let n = miniflux_rest::states::mark_all_read(&conn, &query).map_err(db_err)?;
     ok_line(format!("marked {n} article(s) read"))
 }
 
@@ -1124,6 +1188,19 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
     let conn = open_rw(path)?;
     let detail = db::get_article(&conn, id)
         .map_err(|_| AxiError::runtime(format!("article #{id} not found")))?;
+    if db::is_rest_article(&conn, id).map_err(db_err)? {
+        // REST-managed articles: session-only temporary extraction. Only the
+        // returned text leaves this call; no DB/disk/server persistence.
+        let url = miniflux_rest::temp_extract::rest_temp_url(detail.url.as_deref()).map_err(db_err)?;
+        let policy = miniflux_rest::TempFetchPolicy::default();
+        let value = miniflux_rest::temp_extract::extract_rest_temporary(&url, &policy).await.map_err(db_err)?;
+        let plain = papr_core::sanitize::html_to_text(&value.html);
+        let mut d = Doc::new();
+        d.set("temporary", json!({"id": id, "source": "temporary", "persisted": false, "chars": plain.chars().count()}));
+        d.set("text", json!(plain));
+        d.help(vec!["Temporary result used for this invocation only; the authoritative body was not modified".into()]);
+        return Ok(d.into_toon());
+    }
     let Some(url) = detail.url.clone() else {
         return Err(AxiError::runtime(format!("article #{id} has no URL to extract")));
     };
@@ -1141,6 +1218,117 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
     d.set("extracted", json!({ "id": id, "chars": chars }));
     d.help(vec![format!("Run `papr read {id} --full` to read the extracted text")]);
     Ok(d.into_toon())
+}
+
+async fn cmd_miniflux_rest(path: &Path, cmd: RestCmd) -> Result<String, AxiError> {
+    let mut conn = open_rw(path)?;
+    match cmd {
+        RestCmd::Status => {
+            let st = miniflux_rest::service::status(&conn).map_err(db_err)?;
+            let mut d = Doc::new();
+            d.set("rest", serde_json::to_value(&st).unwrap_or(Value::Null));
+            Ok(d.into_toon())
+        }
+        RestCmd::Connect { url } => {
+            // Token comes from an interactive non-echo prompt or a pre-set
+            // environment variable, never from argv so it cannot be recorded
+            // in shell history or process listings.
+            let token = match std::env::var("PAPR_REST_TOKEN") {
+                Ok(v) if !v.trim().is_empty() => v,
+                _ => {
+                    eprint!("Miniflux API Token: ");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).map_err(|e| AxiError::runtime(format!("read token: {e}")))?;
+                    line.trim().to_string()
+                }
+            };
+            if token.is_empty() { return Err(AxiError::usage("empty token", vec!["Set PAPR_REST_TOKEN or enter the token interactively".into()])); }
+            let out = miniflux_rest::service::connect(&mut conn, &url, &token).await.map_err(|e| clean_err("rest connect failed", e))?;
+            let mut d = Doc::new();
+            d.set("connected", serde_json::to_value(&out).unwrap_or(Value::Null));
+            Ok(d.into_toon())
+        }
+        RestCmd::Disconnect { account } => {
+            let account_id = resolve_rest_account(&conn, account)?;
+            miniflux_rest::service::disconnect(&conn, &account_id).map_err(db_err)?;
+            ok_line(format!("rest: disconnected {account_id} (offline content and pending intents retained)"))
+        }
+        RestCmd::Sync { account } => {
+            let account_id = resolve_rest_account(&conn, account)?;
+            let client = http_client()?;
+            let rep = miniflux_rest::service::run_sync(&mut conn, client, &account_id, &format!("cli-{}", std::process::id())).await.map_err(|e| clean_err("rest sync failed", e))?;
+            let mut d = Doc::new();
+            d.set("sync", serde_json::to_value(&rep).unwrap_or(Value::Null));
+            Ok(d.into_toon())
+        }
+        RestCmd::Reconcile { account } => {
+            let account_id = resolve_rest_account(&conn, account)?;
+            let client = http_client()?;
+            let rep = miniflux_rest::service::run_membership(&mut conn, client, &account_id, &format!("cli-{}", std::process::id())).await.map_err(|e| clean_err("rest reconcile failed", e))?;
+            let mut d = Doc::new();
+            d.set("reconcile", serde_json::to_value(&rep).unwrap_or(Value::Null));
+            Ok(d.into_toon())
+        }
+        RestCmd::Flush { account } => {
+            let account_id = resolve_rest_account(&conn, account)?;
+            let client = http_client()?;
+            let n = miniflux_rest::service::flush(&mut conn, client, &account_id, &format!("cli-{}", std::process::id())).await.map_err(|e| clean_err("rest flush failed", e))?;
+            let mut d = Doc::new();
+            d.set("flushed", json!(n));
+            Ok(d.into_toon())
+        }
+        RestCmd::AutoSync { account, on, off, interval } => {
+            let account_id = resolve_rest_account(&conn, account)?;
+            let current = miniflux_rest::accounts::get_account(&conn, &account_id).map_err(db_err)?;
+            if !on && !off && interval.is_none() {
+                let mut d = Doc::new();
+                d.set("auto", json!({
+                    "account": account_id,
+                    "autoSync": current.auto_sync,
+                    "intervalMin": current.sync_interval_min,
+                    "nextSyncAt": current.next_sync_at,
+                    "lastSyncAttemptAt": current.last_sync_attempt_at,
+                    "lastSyncError": current.last_sync_error,
+                }));
+                return Ok(d.into_toon());
+            }
+            let enabled = if on { true } else if off { false } else { current.auto_sync };
+            let updated = miniflux_rest::service::set_auto_sync(&conn, &account_id, enabled, interval).map_err(db_err)?;
+            let mut d = Doc::new();
+            d.set("auto", json!({
+                "account": updated.account_id,
+                "autoSync": updated.auto_sync,
+                "intervalMin": updated.sync_interval_min,
+                "nextSyncAt": updated.next_sync_at,
+            }));
+            Ok(d.into_toon())
+        }
+        RestCmd::RefreshFeed { feed } => {
+            let link: Option<(String, i64)> = conn.query_row(
+                "SELECT account_id, remote_feed_id FROM miniflux_rest_feed_links WHERE local_feed_id = ?1",
+                rusqlite::params![feed], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(|e| db_err(e.into()))?;
+            let Some((account, remote_feed_id)) = link else {
+                return Err(AxiError::usage(format!("feed #{feed} is not a REST-managed source"), vec!["Use papr refresh --feed <id> for local RSS sources".into()]));
+            };
+            let client = http_client()?;
+            let n = miniflux_rest::service::refresh_feed(&mut conn, client, &account, remote_feed_id).await.map_err(|e| clean_err("rest refresh feed failed", e))?;
+            let mut d = Doc::new();
+            d.set("refresh", json!({"scope": format!("rest feed {feed}"), "remoteFeedId": remote_feed_id, "processed": n}));
+            Ok(d.into_toon())
+        }
+        RestCmd::Cleanup { account, yes } => {
+            require_yes(yes, "rest cleanup", &format!("papr miniflux-rest cleanup --account {account} --yes"))?;
+            miniflux_rest::accounts::clear_account_data(&conn, &account).map_err(db_err)?;
+            ok_line(format!("rest: cleared local account data for {account}"))
+        }
+    }
+}
+
+fn resolve_rest_account(conn: &Connection, account: Option<String>) -> Result<String, AxiError> {
+    if let Some(id) = account { return Ok(id); }
+    if let Some(acc) = miniflux_rest::accounts::active_account(conn).map_err(db_err)? { return Ok(acc.account_id); }
+    Err(AxiError::usage("no active REST account", vec!["Run `papr miniflux-rest connect --url <URL>` first or pass --account".into()]))
 }
 
 fn cmd_folders(path: &Path) -> Result<String, AxiError> {

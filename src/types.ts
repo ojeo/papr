@@ -150,6 +150,15 @@ export interface ArticleDetail {
   translatedLang: string | null;
   enclosures: Enclosure[];
   tags: Tag[];
+  /** Persisted ownership of the article source: "local" or "miniflux_rest". */
+  contentSource?: string;
+  /** REST account id for managed articles; absent for local-domain articles. */
+  restAccountId?: string | null;
+  /** REST-only explicit opt-in for automatic client-side full-text extraction. */
+  restAutoExtract?: boolean;
+  /** REST outbox state for read/starred when an intent or conflict exists. */
+  restReadState?: string | null;
+  restStarredState?: string | null;
 }
 
 export interface SmartCounts {

@@ -378,6 +378,13 @@ pub async fn connect(
     pass: &str,
     provider: Option<&str>,
 ) -> AppResult<()> {
+    {
+        let conn = db.lock().await;
+        let rest_active: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM miniflux_rest_accounts WHERE enabled = 1)", [], |r| r.get::<_, i64>(0)).unwrap_or(0) != 0;
+        if rest_active {
+            return Err(AppError::code("restConflictLegacySync"));
+        }
+    }
     let provider = Provider::from_setting(provider);
     let base = greader_base(url, provider);
     let session = login(http, &base, user, pass).await?; // verifies credentials
@@ -789,6 +796,16 @@ async fn fetch_miniflux_state(
 /// Returns the number of local articles whose state was reconciled plus any
 /// historical starred articles imported from the server.
 pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
+    // Cross-provider backend guard: while an enabled REST account exists, the
+    // legacy GReader path must not perform network sync. Offline reading and
+    // existing queued data are untouched.
+    {
+        let conn = db.lock().await;
+        let rest_active: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM miniflux_rest_accounts WHERE enabled = 1)", [], |r| r.get::<_, i64>(0)).unwrap_or(0) != 0;
+        if rest_active {
+            return Err(AppError::code("restConflictLegacySync"));
+        }
+    }
     let creds = creds(db)
         .await?
         .ok_or_else(|| AppError::code("freshrssNotConnected"))?;
