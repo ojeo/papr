@@ -311,15 +311,11 @@ pub fn save_verified_account(
         account_id = acc.account_id.clone();
         secret_ref = acc.secret_ref.clone();
         secret_store_set(&secret_ref, token)?;
-        tx.execute(
-            "UPDATE miniflux_rest_accounts
-                SET remote_username = ?2, capability_version = ?3, enabled = 1,
-                    auth_state = 'ok', next_sync_at = NULL, last_sync_error = NULL,
-                    binding_revision = binding_revision + 1,
-                    remote_user_id = ?4
-              WHERE account_id = ?1",
-            params![account_id, me.username, caps.version, me.id],
-        )?;
+        // Same verified identity: bump the binding epoch and move the
+        // already-pending local state onto it in this same transaction.
+        // Otherwise an offline read/star queued before reconnect keeps the
+        // old binding_revision and is refused forever by claim_intent.
+        revalidate_existing_account(&tx, &account_id, me, caps)?;
     } else {
         account_id = new_uuid();
         secret_ref = format!("papr:miniflux-rest:{account_id}");
@@ -341,6 +337,54 @@ pub fn save_verified_account(
     tx.commit()?;
     let acc = get_account(conn, &account_id)?;
     Ok((acc, already_existed))
+}
+
+/// Database half of verifying an already-known account after a successful
+/// `/v1/me` probe. The probe established that this is the same identity
+/// (`base_url` + remote numeric user id), so reconnect is not an account
+/// switch: bump the binding fence (in-flight workers with the old epoch still
+/// cannot commit) and rebase all pending account state onto the new epoch.
+///
+/// Explicit conflict states (`diverged` / `paused`) keep their state and
+/// still require a user decision; only their epoch moves so a later
+/// "retry_local" can claim them. `miniflux_rest_delivery_attempts` stays
+/// untouched: it is an audit record of what was sent under the old epoch.
+pub(crate) fn revalidate_existing_account(
+    conn: &Connection,
+    account_id: &str,
+    me: &super::MeDto,
+    caps: &Capabilities,
+) -> AppResult<()> {
+    let old_revision: i64 = conn.query_row(
+        "SELECT binding_revision FROM miniflux_rest_accounts WHERE account_id = ?1",
+        params![account_id],
+        |r| r.get(0),
+    )?;
+    let new_revision = old_revision + 1;
+    conn.execute(
+        "UPDATE miniflux_rest_accounts
+            SET remote_username = ?2, capability_version = ?3, enabled = 1,
+                auth_state = 'ok', next_sync_at = NULL, last_sync_error = NULL,
+                binding_revision = ?4, remote_user_id = ?5
+          WHERE account_id = ?1",
+        params![account_id, me.username, caps.version, new_revision, me.id],
+    )?;
+    // Every queue item stamped with an older epoch was either stranded by a
+    // previous reconnect or written while disconnected. Same-identity
+    // reconnect must resume it, so re-stamp the whole account queue.
+    conn.execute(
+        "UPDATE miniflux_rest_outbox SET binding_revision = ?2 WHERE account_id = ?1 AND binding_revision <> ?2",
+        params![account_id, new_revision],
+    )?;
+    conn.execute(
+        "UPDATE miniflux_rest_pending_entries SET binding_revision = ?2 WHERE account_id = ?1 AND binding_revision <> ?2",
+        params![account_id, new_revision],
+    )?;
+    conn.execute(
+        "UPDATE miniflux_rest_cursors SET binding_revision = ?2 WHERE account_id = ?1 AND binding_revision <> ?2",
+        params![account_id, new_revision],
+    )?;
+    Ok(())
 }
 
 /// Disable an account for network sync but keep its content, identity mapping

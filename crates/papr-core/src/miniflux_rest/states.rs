@@ -5,11 +5,13 @@
 //! Intent states: pending -> sending -> acknowledged -> verified (removed)
 //!                                  sending -> diverged (no auto overwrite)
 //!                                  sending -> paused (definite rejection)
-//!                                  sending -> paused_uncertain (deadline)
+//!                                  sending -> paused_uncertain (deadline/budget)
+//!                                  paused_uncertain -> pending after a post-ACK read-back
 //! Attempt outcomes: claimed -> applied | rejected | unknown | not_applied | abandoned
 //! Only an UNKNOWN attempt outcome is automatically retried, and only with the
-//! same desired value. A different new revision is blocked by the same-field
-//! write gate while any attempt is claimed or unknown.
+//! same desired value, up to UNKNOWN_RETRY_LIMIT attempts; then the intent is
+//! paused_uncertain for an explicit user decision. A different new revision is
+//! blocked by the same-field write gate while any attempt is claimed or unknown.
 
 use super::{accounts, ApiErrorKind, RestApi};
 use crate::db;
@@ -19,6 +21,10 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Design §8.3.1: unknown write outcomes get a finite same-value retry
+/// budget, then pause as a visible conflict instead of retrying forever.
+const UNKNOWN_RETRY_LIMIT: i64 = 3;
 
 pub fn now_ts() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -344,7 +350,8 @@ pub fn claim_intent(
     )?;
     let attempt_id = tx.last_insert_rowid();
     tx.execute(
-        "UPDATE miniflux_rest_outbox SET delivery_state = 'sending', attempt_count = attempt_count + 1, updated_at = ?4
+        "UPDATE miniflux_rest_outbox SET delivery_state = 'sending', attempt_count = attempt_count + 1, updated_at = ?4,
+                ack_revision = NULL, ack_value = NULL, ack_at = NULL, verify_due_at = NULL
           WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND revision = ?5",
         params![account_id, remote_entry_id, field, now, intent.revision],
     )?;
@@ -389,20 +396,26 @@ pub fn complete_attempt(
         params![attempt_id, outcome, now],
     )?;
     if let Some(intent) = get_intent(&tx, account_id, remote_entry_id, &field)? {
+        // An applied attempt always gets a post-ACK causal barrier sequence
+        // and is recorded as ACK evidence, even when a newer local revision
+        // already superseded it. In the superseded case the intent stays
+        // `paused_uncertain` (the newer desired value must not be
+        // overwritten), and a read-back that starts after this ACK can
+        // release the new revision without any user action.
+        if outcome == "applied" {
+            let seq: i64 = tx.query_row(
+                "INSERT INTO miniflux_rest_sequences(name, value) VALUES ('rest_request_seq', 1)
+                 ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value", [], |r| r.get(0),
+            )?;
+            if field == "read" {
+                tx.execute("UPDATE miniflux_rest_entry_links SET read_ack_seq = ?3 WHERE account_id = ?1 AND remote_entry_id = ?2", params![account_id, remote_entry_id, seq])?;
+            } else {
+                tx.execute("UPDATE miniflux_rest_entry_links SET starred_ack_seq = ?3 WHERE account_id = ?1 AND remote_entry_id = ?2", params![account_id, remote_entry_id, seq])?;
+            }
+        }
         if intent.revision == sent_revision {
             match outcome {
                 "applied" => {
-                    // Allocate a post-ACK causal barrier sequence. Only a
-                    // read-back with a sequence beyond it can verify the ACK.
-                    let ack_seq: i64 = tx.query_row(
-                        "INSERT INTO miniflux_rest_sequences(name, value) VALUES ('rest_request_seq', 1)
-                         ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value", [], |r| r.get(0),
-                    )?;
-                    if field == "read" {
-                        tx.execute("UPDATE miniflux_rest_entry_links SET read_ack_seq = ?3 WHERE account_id = ?1 AND remote_entry_id = ?2", params![account_id, remote_entry_id, ack_seq])?;
-                    } else {
-                        tx.execute("UPDATE miniflux_rest_entry_links SET starred_ack_seq = ?3 WHERE account_id = ?1 AND remote_entry_id = ?2", params![account_id, remote_entry_id, ack_seq])?;
-                    }
                     tx.execute(
                         "UPDATE miniflux_rest_outbox SET delivery_state = 'acknowledged', ack_revision = ?4, ack_value = ?5, ack_at = ?3, verify_due_at = ?3, last_error = NULL, updated_at = ?3
                           WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?6 AND revision = ?4",
@@ -410,12 +423,24 @@ pub fn complete_attempt(
                     )?;
                 }
                 "unknown" => {
-                    let next = now + retry_delay_secs.max(1);
-                    tx.execute(
-                        "UPDATE miniflux_rest_outbox SET delivery_state = 'pending', next_retry_at = ?4, last_error = ?5, updated_at = ?3
-                          WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?6 AND revision = ?7",
-                        params![account_id, remote_entry_id, now, next, cleaned_error, field, sent_revision],
+                    let unknown_count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM miniflux_rest_delivery_attempts WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND sent_revision = ?4 AND outcome = 'unknown'",
+                        params![account_id, remote_entry_id, field, sent_revision], |r| r.get(0),
                     )?;
+                    if unknown_count >= UNKNOWN_RETRY_LIMIT {
+                        tx.execute(
+                            "UPDATE miniflux_rest_outbox SET delivery_state = 'paused_uncertain', next_retry_at = NULL, last_error = ?4, conflict_count = conflict_count + 1, updated_at = ?3
+                              WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?5 AND revision = ?6",
+                            params![account_id, remote_entry_id, now, cleaned_error, field, sent_revision],
+                        )?;
+                    } else {
+                        let next = now + retry_delay_secs.max(1);
+                        tx.execute(
+                            "UPDATE miniflux_rest_outbox SET delivery_state = 'pending', next_retry_at = ?4, last_error = ?5, updated_at = ?3
+                              WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?6 AND revision = ?7",
+                            params![account_id, remote_entry_id, now, next, cleaned_error, field, sent_revision],
+                        )?;
+                    }
                 }
                 _ => {
                     tx.execute(
@@ -425,6 +450,15 @@ pub fn complete_attempt(
                     )?;
                 }
             }
+        } else if outcome == "applied" {
+            // Preserve the newer revision's delivery_state, but attach the
+            // old attempt's ACK evidence so verify_acknowledged / read-back
+            // can decide whether to send the latest value.
+            tx.execute(
+                "UPDATE miniflux_rest_outbox SET ack_revision = ?4, ack_value = ?5, ack_at = ?3, verify_due_at = ?3, last_error = NULL, updated_at = ?3
+                  WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?6 AND revision = ?7",
+                params![account_id, remote_entry_id, now, sent_revision, sent_value as i64, field, intent.revision],
+            )?;
         } else {
             tx.execute(
                 "UPDATE miniflux_rest_outbox SET last_error = COALESCE(?4, last_error), updated_at = ?3
@@ -466,21 +500,33 @@ pub fn complete_attempt(
 /// Never assumes the server aborted the request; blocks new different values.
 pub fn expire_overdue_attempts(conn: &Connection, account_id: &str, now: i64) -> AppResult<usize> {
     let tx = conn.unchecked_transaction()?;
-    let rows: Vec<(i64, i64, String)> = {
-        let mut stmt = tx.prepare("SELECT attempt_id, remote_entry_id, field FROM miniflux_rest_delivery_attempts WHERE account_id = ?1 AND outcome = 'claimed' AND request_deadline <= ?2")?;
-        let v = stmt.query_map(params![account_id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let rows: Vec<(i64, i64, String, i64)> = {
+        let mut stmt = tx.prepare("SELECT attempt_id, remote_entry_id, field, sent_revision FROM miniflux_rest_delivery_attempts WHERE account_id = ?1 AND outcome = 'claimed' AND request_deadline <= ?2")?;
+        let v = stmt.query_map(params![account_id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? .collect::<Result<Vec<_>, _>>()?;
         v
     };
     let mut n = 0;
-    for (attempt_id, remote_entry_id, field) in rows {
+    for (attempt_id, remote_entry_id, field, sent_revision) in rows {
         tx.execute("UPDATE miniflux_rest_delivery_attempts SET outcome = 'unknown', became_unknown_at = ?2 WHERE attempt_id = ?1", params![attempt_id, now])?;
         if let Some(intent) = get_intent(&tx, account_id, remote_entry_id, &field)? {
             if intent.delivery_state == "sending" {
-                tx.execute(
-                    "UPDATE miniflux_rest_outbox SET delivery_state = 'pending', next_retry_at = ?4, last_error = 'write outcome unknown after deadline', updated_at = ?5
-                      WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND revision = ?6",
-                    params![account_id, remote_entry_id, field, now, now + 5, intent.revision],
+                let unknown_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM miniflux_rest_delivery_attempts WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND sent_revision = ?4 AND outcome = 'unknown'",
+                    params![account_id, remote_entry_id, field, sent_revision], |r| r.get(0),
                 )?;
+                if unknown_count >= UNKNOWN_RETRY_LIMIT {
+                    tx.execute(
+                        "UPDATE miniflux_rest_outbox SET delivery_state = 'paused_uncertain', next_retry_at = NULL, last_error = 'write outcome unknown after deadline; retry budget reached', conflict_count = conflict_count + 1, updated_at = ?4
+                          WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND revision = ?5",
+                        params![account_id, remote_entry_id, field, now, intent.revision],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE miniflux_rest_outbox SET delivery_state = 'pending', next_retry_at = ?4, last_error = 'write outcome unknown after deadline', updated_at = ?5
+                          WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND revision = ?6",
+                        params![account_id, remote_entry_id, field, now, now + 5, intent.revision],
+                    )?;
+                }
             }
         }
         n += 1;
@@ -509,8 +555,12 @@ fn set_remote_observation(tx: &Connection, account_id: &str, remote_entry_id: i6
 /// Process a read-back observation for one field. Sequence barrier: only
 /// accept observations newer than last accepted observation and newer than any
 /// local user operation / ACK that it is supposed to confirm.
-/// - pending/sending/paused_uncertain intent: local projection wins; remote
+/// - pending/sending/paused intent: local projection wins; remote
 ///   observation stored for conflict visibility, intent untouched.
+/// - paused_uncertain intent with an older ACK (ack_revision < revision):
+///   a read-back started after that ACK may release it - latest desired
+///   already observed -> verified; old ack value observed -> pending
+///   (send the latest revision); anything else -> diverged.
 /// - acknowledged intent: matching value -> verified (remove intent);
 ///   mismatching value -> 'diverged'; NEVER auto-resend.
 /// - no intent: remote observation wins and updates local projection.
@@ -536,7 +586,42 @@ pub fn apply_readback(
     let intent = get_intent(&tx, account_id, remote_entry_id, field)?;
     if let Some(intent) = intent {
         match intent.delivery_state.as_str() {
-            "pending" | "sending" | "paused_uncertain" | "paused" => {
+            "paused_uncertain" => {
+                set_remote_observation(&tx, account_id, remote_entry_id, field, observed, observed_seq, now)?;
+                // A newer revision may have superseded an older attempt that
+                // was already ACKed. Its ACK evidence is stored on this
+                // intent (ack_revision < revision). Only a read-back that
+                // started after that ACK may release the gate:
+                //   observed == latest desired  -> already verified, drop it
+                //   observed == old ack value   -> old ACK confirmed; send latest
+                //   anything else               -> real divergence, needs user
+                let old_ack = intent.ack_revision.is_some_and(|r| r < intent.revision);
+                if old_ack && observed_seq > ack_seq {
+                    if observed == intent.desired_value {
+                        if let Some(aid) = local_article {
+                            if field == "read" { tx.execute("UPDATE articles SET is_read = ?2 WHERE id = ?1", params![aid, observed])?; }
+                            else { tx.execute("UPDATE articles SET is_starred = ?2 WHERE id = ?1", params![aid, observed])?; }
+                        }
+                        tx.execute("DELETE FROM miniflux_rest_outbox WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND revision = ?4", params![account_id, remote_entry_id, field, intent.revision])?;
+                    } else if intent.ack_value == Some(observed) {
+                        // The old applied write is confirmed. The newer local
+                        // revision is now known not to be on the server: let
+                        // the next claim send it as an absolute value.
+                        tx.execute(
+                            "UPDATE miniflux_rest_outbox SET delivery_state = 'pending', next_retry_at = NULL, last_error = NULL, updated_at = ?4
+                              WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND revision = ?5",
+                            params![account_id, remote_entry_id, field, now, intent.revision],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE miniflux_rest_outbox SET delivery_state = 'diverged', last_error = 'remote observation differs after ACK', updated_at = ?4
+                              WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3",
+                            params![account_id, remote_entry_id, field, now],
+                        )?;
+                    }
+                }
+            }
+            "pending" | "sending" | "paused" => {
                 set_remote_observation(&tx, account_id, remote_entry_id, field, observed, observed_seq, now)?;
             }
             "acknowledged" => {
@@ -651,7 +736,7 @@ pub fn resolve_conflict(conn: &Connection, account_id: &str, remote_entry_id: i6
         "retry_local" => {
             let _ = intent;
             tx.execute("UPDATE miniflux_rest_delivery_attempts SET outcome = 'abandoned' WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3 AND outcome IN ('claimed', 'unknown')", params![account_id, remote_entry_id, field])?;
-            tx.execute("UPDATE miniflux_rest_outbox SET delivery_state = 'pending', next_retry_at = NULL, last_error = NULL WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3", params![account_id, remote_entry_id, field])?;
+            tx.execute("UPDATE miniflux_rest_outbox SET delivery_state = 'pending', next_retry_at = NULL, last_error = NULL, ack_revision = NULL, ack_value = NULL, ack_at = NULL, verify_due_at = NULL WHERE account_id = ?1 AND remote_entry_id = ?2 AND field = ?3", params![account_id, remote_entry_id, field])?;
         }
         _ => return Err(AppError::code("restInvalidDecision")),
     }
@@ -701,12 +786,20 @@ pub async fn flush_outbox(
 }
 
 /// Verify acknowledged intents via read-back that starts after their ACK.
+/// Also verifies a superseded newer revision whose older attempt was ACKed:
+/// its ACK evidence is stored on the intent (ack_revision < revision), and a
+/// fresh read-back after that ACK can release it to pending.
 /// Returns count still awaiting confirmation (network failed, etc.).
 pub async fn verify_acknowledged(conn: &mut Connection, api: &RestApi, account_id: &str, lease: &mut super::sync::LeaseGuard<'_>) -> AppResult<usize> {
     let now = now_ts();
     let due: Vec<OutboxIntent> = {
         let all = list_intents(conn, account_id)?;
-        all.into_iter().filter(|i| i.delivery_state == "acknowledged" && i.verify_due_at.is_some_and(|d| d <= now)).collect()
+        all.into_iter().filter(|i| {
+            i.verify_due_at.is_some_and(|d| d <= now)
+                && (i.delivery_state == "acknowledged"
+                    || (i.delivery_state == "paused_uncertain"
+                        && i.ack_revision.is_some_and(|r| r < i.revision)))
+        }).collect()
     };
     let mut remaining = 0usize;
     for intent in due {
@@ -932,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn outbox_new_revision_waits_for_old_inflight_and_then_old_applied_ack_blocks_it() {
+    fn outbox_new_revision_is_released_by_post_ack_readback_and_sends_latest() {
         let conn = db();
         account(&conn);
         let u = repository::upsert_entry(&conn, "acc-1", 1, &entry(101, "<p>x</p>", "unread", false)).unwrap();
@@ -945,19 +1038,94 @@ mod tests {
         assert_eq!(intent.delivery_state, "paused_uncertain");
         assert!(states::claimable_intents(&conn, "acc-1", now_ts()).unwrap().is_empty());
         assert!(states::claim_intent(&conn, "acc-1", 101, "read", 1, now_ts(), 10).unwrap().is_none());
+        // A read started before the ACK must not be able to release the gate.
+        let stale_seq = states::allocate_request_seq(&conn).unwrap();
         // rev1 returns applied: still blocked pending read-back; not sent.
         states::complete_attempt(&conn, "acc-1", attempt1, "applied", None, now_ts(), 0).unwrap();
+        let after_ack = states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap();
+        assert_eq!(after_ack.delivery_state, "paused_uncertain");
+        assert_eq!(after_ack.ack_revision, Some(1), "the old ACK must stay attached to the superseded intent");
+        assert_eq!(after_ack.ack_value, Some(true));
         assert!(states::claimable_intents(&conn, "acc-1", now_ts()).unwrap().is_empty());
-        // Read-back shows server has read (old value): intent is still paused_uncertain (acked old not equal new desired).
+        states::apply_readback(&conn, "acc-1", 101, "read", true, stale_seq, now_ts()).unwrap();
+        assert_eq!(states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap().delivery_state, "paused_uncertain");
+        // Read-back shows the server has the old acked value. That confirms the
+        // old write; the newer desired value is now claimable without user action.
         let seq = states::allocate_request_seq(&conn).unwrap();
         states::apply_readback(&conn, "acc-1", 101, "read", true, seq, now_ts()).unwrap();
         let intent = states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap();
-        assert_eq!(intent.delivery_state, "paused_uncertain");
-        // Explicit user retry releases gate; newest value then claimable.
-        states::resolve_conflict(&conn, "acc-1", 101, "read", "retry_local").unwrap();
+        assert_eq!(intent.delivery_state, "pending");
+        assert!(!intent.desired_value);
         let (a2, _, _, i2) = states::claim_intent(&conn, "acc-1", 101, "read", 1, now_ts(), 10).unwrap().unwrap();
         assert!(!i2.desired_value);
         assert!(a2 > 0);
+        // The latest revision now goes through the normal ACK -> read-back -> verified path.
+        states::complete_attempt(&conn, "acc-1", a2, "applied", None, now_ts(), 0).unwrap();
+        let verified_ack = states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap();
+        assert_eq!(verified_ack.delivery_state, "acknowledged");
+        let seq2 = states::allocate_request_seq(&conn).unwrap();
+        states::apply_readback(&conn, "acc-1", 101, "read", false, seq2, now_ts()).unwrap();
+        assert!(states::get_intent(&conn, "acc-1", 101, "read").unwrap().is_none());
+        assert!(!crate::db::get_article(&conn, u.local_article_id).unwrap().is_read);
+    }
+
+    #[test]
+    fn set_field_after_ack_is_released_by_post_ack_readback() {
+        let conn = db();
+        account(&conn);
+        let u = repository::upsert_entry(&conn, "acc-1", 1, &entry(101, "<p>x</p>", "unread", false)).unwrap();
+        states::set_read(&conn, u.local_article_id, true).unwrap();
+        let (a1, _, _, _) = states::claim_intent(&conn, "acc-1", 101, "read", 1, now_ts(), 10).unwrap().unwrap();
+        states::complete_attempt(&conn, "acc-1", a1, "applied", None, now_ts(), 0).unwrap();
+        assert_eq!(states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap().delivery_state, "acknowledged");
+        // Toggle before the acknowledged write is verified: keep the ACK evidence
+        // but make the new desired value the one that eventually gets sent.
+        states::set_read(&conn, u.local_article_id, false).unwrap();
+        let waited = states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap();
+        assert_eq!(waited.delivery_state, "paused_uncertain");
+        assert_eq!(waited.ack_revision, Some(1));
+        assert!(states::claimable_intents(&conn, "acc-1", now_ts()).unwrap().is_empty());
+        let seq = states::allocate_request_seq(&conn).unwrap();
+        states::apply_readback(&conn, "acc-1", 101, "read", true, seq, now_ts()).unwrap();
+        let pending = states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap();
+        assert_eq!(pending.delivery_state, "pending");
+        assert!(!pending.desired_value);
+        let claimed = states::claim_intent(&conn, "acc-1", 101, "read", 1, now_ts(), 10).unwrap();
+        assert!(claimed.is_some(), "the latest revision must be sent without retry_local");
+    }
+
+    #[test]
+    fn reconnect_rebases_pending_state_onto_new_binding_epoch() {
+        let conn = db();
+        account(&conn);
+        let u = repository::upsert_entry(&conn, "acc-1", 1, &entry(101, "<p>x</p>", "unread", false)).unwrap();
+        states::set_read(&conn, u.local_article_id, true).unwrap();
+        repository::record_pending(&conn, "acc-1", 202, "new_entries", "global", "unknown remote feed binding", 1, None, false, now_ts()).unwrap();
+        repository::put_cursor(&conn, "acc-1", "global", "new_entries", 1, &serde_json::json!({"committed_high_id": 100})).unwrap();
+
+        // The old reconnect path bumped the epoch and left the queue behind.
+        conn.execute("UPDATE miniflux_rest_accounts SET binding_revision = 2 WHERE account_id = 'acc-1'", []).unwrap();
+        assert!(states::claim_intent(&conn, "acc-1", 101, "read", 1, now_ts(), 10).unwrap().is_none(),
+            "a stale binding epoch must remain blocked");
+
+        let me = crate::miniflux_rest::MeDto { id: 1, username: "tester".into(), is_admin: false, timezone: None };
+        let caps = crate::miniflux_rest::Capabilities {
+            version: "2.3.6".into(), parsed: Some((2, 3, 6)), ids_endpoint: true,
+            absolute_starred: true, fetch_content: true, supported: true, advisory_only: false,
+        };
+        crate::miniflux_rest::accounts::revalidate_existing_account(&conn, "acc-1", &me, &caps).unwrap();
+
+        let account_rev: i64 = conn.query_row("SELECT binding_revision FROM miniflux_rest_accounts WHERE account_id = 'acc-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(account_rev, 3);
+        let intent_rev: i64 = conn.query_row("SELECT binding_revision FROM miniflux_rest_outbox WHERE account_id = 'acc-1' AND remote_entry_id = 101 AND field = 'read'", [], |r| r.get(0)).unwrap();
+        assert_eq!(intent_rev, 3);
+        let pending_rev: i64 = conn.query_row("SELECT binding_revision FROM miniflux_rest_pending_entries WHERE account_id = 'acc-1' AND remote_entry_id = 202", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending_rev, 3);
+        let cursor_rev: i64 = conn.query_row("SELECT binding_revision FROM miniflux_rest_cursors WHERE account_id = 'acc-1' AND task_kind = 'new_entries'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cursor_rev, 3);
+
+        let claimed = states::claim_intent(&conn, "acc-1", 101, "read", 1, now_ts(), 10).unwrap();
+        assert!(claimed.is_some(), "same-identity reconnect must resume pending outbox intents");
     }
 
     #[test]
@@ -982,6 +1150,33 @@ mod tests {
         let cur = states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap();
         assert_eq!(cur.delivery_state, "paused_uncertain");
         assert!(states::claimable_intents(&conn, "acc-1", now_ts() + 100).unwrap().is_empty());
+    }
+
+
+    #[test]
+    fn unknown_outcome_retry_budget_pauses_instead_of_looping_forever() {
+        let conn = db();
+        account(&conn);
+        let u = repository::upsert_entry(&conn, "acc-1", 1, &entry(101, "<p>x</p>", "unread", false)).unwrap();
+        states::set_read(&conn, u.local_article_id, true).unwrap();
+        let t0 = now_ts();
+        for round in 0..3i64 {
+            let claimed = states::claim_intent(&conn, "acc-1", 101, "read", 1, t0 + round * 100, 10).unwrap();
+            assert!(claimed.is_some(), "unknown same-value retry {round} must still be claimable before the budget is spent");
+            assert_eq!(states::expire_overdue_attempts(&conn, "acc-1", t0 + round * 100 + 20).unwrap(), 1);
+            let intent = states::get_intent(&conn, "acc-1", 101, "read").unwrap().unwrap();
+            if round < 2 {
+                assert_eq!(intent.delivery_state, "pending");
+            } else {
+                assert_eq!(intent.delivery_state, "paused_uncertain");
+                assert_eq!(intent.conflict_count, 1);
+                assert!(intent.next_retry_at.is_none());
+            }
+        }
+        assert!(states::claimable_intents(&conn, "acc-1", t0 + 500).unwrap().is_empty());
+        // The conflict stays visible and the explicit user retry can restart it.
+        states::resolve_conflict(&conn, "acc-1", 101, "read", "retry_local").unwrap();
+        assert_eq!(states::claimable_intents(&conn, "acc-1", t0 + 500).unwrap().len(), 1);
     }
 
     #[test]
