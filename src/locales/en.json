@@ -124,6 +124,8 @@
     "menuRemoveReadLater": "Remove from read later",
     "menuMarkRead": "Mark as read",
     "menuMarkUnread": "Mark as unread",
+    "menuMarkAboveRead": "Mark above as read",
+    "menuMarkBelowRead": "Mark below as read",
     "menuCopyLink": "Copy link",
     "linkCopied": "Link copied",
     "countArticles": "{{count}}{{suffix}} articles",
@@ -308,6 +310,8 @@
       "sidebarCounts": "Show unread counts in sidebar",
       "cardThumbs": "Show thumbnails on article cards",
       "cardThumbsDesc": "Only applies in card view",
+      "hoverPreview": "Show article hover previews",
+      "hoverPreviewDesc": "Show a fuller overview after resting the pointer on an article",
       "reduceMotion": "Reduce motion",
       "reduceMotionDesc": "Turn off interface transitions and animations"
     },

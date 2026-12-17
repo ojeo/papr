@@ -90,6 +90,8 @@ export const OPEN_MODES: readonly OpenMode[] = ["reader", "extracted", "web"];
 export interface Prefs {
   showSidebarCounts: boolean;
   showCardThumbs: boolean;
+  /** Show the fuller article overview after resting the pointer on a row. */
+  showHoverPreview: boolean;
   reduceMotion: boolean;
   showReadingTime: boolean;
   markReadOnOpen: boolean;
@@ -218,6 +220,7 @@ interface UiState {
 const PREF_KEYS: (keyof Prefs)[] = [
   "showSidebarCounts",
   "showCardThumbs",
+  "showHoverPreview",
   "reduceMotion",
   "showReadingTime",
   "markReadOnOpen",
@@ -281,6 +284,7 @@ function loadPrefs(): Prefs {
   return {
     showSidebarCounts: ls.bool("pref.showSidebarCounts", true),
     showCardThumbs: ls.bool("pref.showCardThumbs", true),
+    showHoverPreview: ls.bool("pref.showHoverPreview", true),
     reduceMotion: ls.bool("pref.reduceMotion", false),
     showReadingTime: ls.bool("pref.showReadingTime", true),
     markReadOnOpen: ls.bool("pref.markReadOnOpen", true),

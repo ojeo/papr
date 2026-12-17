@@ -9,12 +9,17 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useMarkAllRead } from "../hooks/useMarkAllRead";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { listMarkAllReadRequest } from "../lib/markAllRead";
+import { articlePageItems } from "../lib/articlePages";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { relTime } from "../lib/feedMeta";
 import { isMac, modCombo } from "../lib/platform";
 import { reportError, toast } from "../toast";
 import { clampToViewport } from "../lib/viewport";
-import type { ArticleSummary, Feed } from "../types";
+import type {
+  ArticleSummary,
+  Feed,
+  RelativeMarkReadRequest,
+} from "../types";
 import Icon from "./Icon";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 
@@ -29,6 +34,10 @@ interface Hover {
   top: number;
   left: number;
 }
+
+/** Everything needed to replay an above/below action against the list as it
+ *  stood when the context menu opened (not as it stands after a refresh). */
+type RelativeReadSnapshot = Omit<RelativeMarkReadRequest, "above">;
 
 export default function ArticleList({ onToast }: Props) {
   const { t, i18n } = useTranslation();
@@ -52,6 +61,7 @@ export default function ArticleList({ onToast }: Props) {
   const viewMode = useUi((s) => s.viewMode);
   const density = useUi((s) => s.density);
   const showCardThumbs = useUi((s) => s.prefs.showCardThumbs);
+  const showHoverPreview = useUi((s) => s.prefs.showHoverPreview);
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
 
@@ -87,6 +97,7 @@ export default function ArticleList({ onToast }: Props) {
     x: number;
     y: number;
     article: ArticleSummary;
+    snapshot: RelativeReadSnapshot;
   } | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
@@ -99,15 +110,22 @@ export default function ArticleList({ onToast }: Props) {
     queryKey: ["articles", query, unreadOnly, sortOldest, listAnchor],
     initialPageParam: listAnchor,
     queryFn: ({ pageParam }) =>
-      api.listArticles(query, unreadOnly, null, sortOldest, PAGE, pageParam as number),
+      api.listArticlesPage(
+        query,
+        unreadOnly,
+        null,
+        sortOldest,
+        PAGE,
+        pageParam as number,
+      ),
     getNextPageParam: (last, _all, lastParam) =>
-      last.length < PAGE ? undefined : (lastParam as number) + PAGE,
+      last.articles.length < PAGE ? undefined : (lastParam as number) + PAGE,
     getPreviousPageParam: (_first, _all, firstParam) =>
       (firstParam as number) > 0 ? Math.max(0, (firstParam as number) - PAGE) : undefined,
   });
 
   const items: ArticleSummary[] = useMemo(
-    () => browse.data?.pages.flat() ?? [],
+    () => browse.data?.pages.flatMap(articlePageItems) ?? [],
     [browse.data],
   );
   // Global row offset of `items[0]` — the param of the earliest loaded page
@@ -115,6 +133,18 @@ export default function ArticleList({ onToast }: Props) {
   // of `items[k]` is `baseOffset + k`, the bridge between the virtual list's
   // local indices and the backend's absolute positions (`article_index`).
   const baseOffset = (browse.data?.pageParams?.[0] as number | undefined) ?? listAnchor;
+
+  // Snapshot watermark of the page this list context started on. The initial
+  // page (at `listAnchor`) can move in `pages` when newer pages are prepended,
+  // so locate it by its page param and keep it even though later page loads
+  // carry newer database watermarks. A refresh of this context replaces that
+  // page (and its watermark) together with the rows the user can see.
+  const snapshotWatermark = useMemo(() => {
+    const data = browse.data;
+    if (!data) return 0;
+    const i = data.pageParams.findIndex((p) => p === listAnchor);
+    return data.pages[i]?.watermark ?? data.pages[0]?.watermark ?? 0;
+  }, [browse.data, listAnchor]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowEstimate =
@@ -306,6 +336,14 @@ export default function ArticleList({ onToast }: Props) {
     setHover(null);
   }, [query, unreadOnly, sortOldest]);
 
+  // Turning hover previews off takes effect immediately, including one that is
+  // already visible or whose 650ms opening timer is still pending.
+  useEffect(() => {
+    if (showHoverPreview) return;
+    window.clearTimeout(hoverTimer.current);
+    setHover(null);
+  }, [showHoverPreview]);
+
   // Jump back to the top of the list whenever the sidebar selection changes.
   // The scroll container stays mounted across the query swap, so without this
   // a new feed/folder/tag opens scrolled to wherever the *previous* list was
@@ -337,6 +375,10 @@ export default function ArticleList({ onToast }: Props) {
   };
 
   const onHover = (a: ArticleSummary, e: React.MouseEvent) => {
+    if (!showHoverPreview) {
+      leaveHover();
+      return;
+    }
     if (
       e.target instanceof Element &&
       e.target.closest("[data-no-hover-preview]")
@@ -362,7 +404,10 @@ export default function ArticleList({ onToast }: Props) {
     setHover(null);
   };
 
-  const articleMenu = (a: ArticleSummary): MenuEntry[] => [
+  const articleMenu = (
+    a: ArticleSummary,
+    snapshot: RelativeReadSnapshot,
+  ): MenuEntry[] => [
     { icon: "open", label: t("articleList.menuOpen"), shortcut: "⏎", onClick: () => openArticle(a.id) },
     ...(a.url
       ? ([
@@ -394,6 +439,21 @@ export default function ArticleList({ onToast }: Props) {
       label: a.isRead ? t("articleList.menuMarkUnread") : t("articleList.menuMarkRead"),
       shortcut: "U",
       onClick: () => actions.setRead(a.id, !a.isRead),
+    },
+    { separator: true },
+    {
+      icon: "arrow-up",
+      label: t("articleList.menuMarkAboveRead"),
+      onClick: () => {
+        void markAllRead.runRelative({ ...snapshot, above: true });
+      },
+    },
+    {
+      icon: "arrow-down",
+      label: t("articleList.menuMarkBelowRead"),
+      onClick: () => {
+        void markAllRead.runRelative({ ...snapshot, above: false });
+      },
     },
     ...(a.url
       ? ([
@@ -638,7 +698,22 @@ export default function ArticleList({ onToast }: Props) {
                     onClick={() => openArticle(a.id)}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      setMenu({ x: e.clientX, y: e.clientY, article: a });
+                      leaveHover();
+                      // Capture the query/filter/sort and page watermark now.
+                      // The menu stays bound to this snapshot even if a feed
+                      // refresh inserts rows while the menu is open.
+                      setMenu({
+                        x: e.clientX,
+                        y: e.clientY,
+                        article: a,
+                        snapshot: {
+                          query: structuredClone(query),
+                          unreadOnly,
+                          oldestFirst: sortOldest,
+                          anchorId: a.id,
+                          snapshotMaxId: snapshotWatermark,
+                        },
+                      });
                     }}
                     onMouseEnter={(e) => onHover(a, e)}
                     onMouseLeave={leaveHover}
@@ -706,13 +781,15 @@ export default function ArticleList({ onToast }: Props) {
         <div style={{ height: 60 }} />
       </div>
 
-      {hover && <HoverPreview {...hover} feedTitle={hover.article.feedTitle} />}
+      {hover && showHoverPreview && (
+        <HoverPreview {...hover} feedTitle={hover.article.feedTitle} />
+      )}
 
       {menu && (
         <ContextMenu
           x={menu.x}
           y={menu.y}
-          items={articleMenu(menu.article)}
+          items={articleMenu(menu.article, menu.snapshot)}
           onClose={() => setMenu(null)}
         />
       )}

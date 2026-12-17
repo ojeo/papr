@@ -130,11 +130,70 @@ pub fn set_starred(conn: &Connection, article_id: i64, starred: bool) -> AppResu
     set_field(conn, article_id, "starred", starred)
 }
 
+/// Mark a concrete set of article ids as read and return the ids that actually
+/// changed, routing each row by its persisted ownership. Local rows are flipped
+/// together with their legacy sync-queue entries in one transaction; each REST
+/// row goes through [`set_field`] so it gets its own per-article outbox intent
+/// (never a remote account-level sweep). Ids that are already read or no longer
+/// exist are ignored, which makes replaying a captured snapshot harmless.
+pub fn mark_ids_read_changed(conn: &Connection, ids: &[i64]) -> AppResult<Vec<i64>> {
+    let mut unique = ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+
+    let mut rest_ids = Vec::new();
+    let mut changed = Vec::new();
+    let tx = conn.unchecked_transaction()?;
+    for aid in unique {
+        let feed_id: Option<i64> = tx
+            .query_row(
+                "SELECT feed_id FROM articles WHERE id = ?1 AND is_read = 0",
+                params![aid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(feed_id) = feed_id else { continue };
+        if db::is_rest_feed(&tx, feed_id)? {
+            rest_ids.push(aid);
+            continue;
+        }
+        if db::is_freshrss_connected(&tx) {
+            tx.execute(
+                "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 1)
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 1",
+                params![aid],
+            )?;
+        }
+        let n = tx.execute(
+            "UPDATE articles SET is_read = 1 WHERE id = ?1 AND is_read = 0",
+            params![aid],
+        )?;
+        if n > 0 {
+            changed.push(aid);
+        }
+    }
+    tx.commit()?;
+
+    for aid in rest_ids {
+        if set_field(conn, aid, "read", true).is_ok() {
+            changed.push(aid);
+        }
+    }
+    Ok(changed)
+}
+
+/// Count-only convenience wrapper for callers that do not need to patch UI
+/// caches. Tauri commands use [`mark_ids_read_changed`] so the article list can
+/// update rows in place instead of refetching and yanking them out of view.
+pub fn mark_ids_read(conn: &Connection, ids: &[i64]) -> AppResult<usize> {
+    Ok(mark_ids_read_changed(conn, ids)?.len())
+}
+
 /// Bulk mark-all for a view. Resolve the actual selected IDs first and group
 /// by persisted ownership. REST rows each get a per-article intent through the
 /// unified service (never a remote account-level mark-all, so articles not yet
 /// downloaded are never affected).
-pub fn mark_all_read(conn: &Connection, query: &ArticleQuery) -> AppResult<usize> {
+pub fn mark_all_read_changed(conn: &Connection, query: &ArticleQuery) -> AppResult<Vec<i64>> {
     let (pred, id): (&str, Option<i64>) = match query {
         ArticleQuery::All | ArticleQuery::Unread => ("1=1", None),
         ArticleQuery::Starred => ("is_starred = 1", None),
@@ -152,26 +211,12 @@ pub fn mark_all_read(conn: &Connection, query: &ArticleQuery) -> AppResult<usize
         stmt.query_map(params_from_iter(bind.clone()), |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?
     };
     drop(stmt);
-    let mut rest_ids = Vec::new();
-    let mut local_count = 0usize;
-    let tx = conn.unchecked_transaction()?;
-    for aid in ids {
-        let feed_id: i64 = tx.query_row("SELECT feed_id FROM articles WHERE id = ?1", params![aid], |r| r.get(0))?;
-        if db::is_rest_feed(&tx, feed_id)? {
-            rest_ids.push(aid);
-            continue;
-        }
-        if db::is_freshrss_connected(&tx) {
-            tx.execute("INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 1) ON CONFLICT(article_id, field) DO UPDATE SET value = 1", params![aid])?;
-        }
-        local_count += tx.execute("UPDATE articles SET is_read = 1 WHERE id = ?1 AND is_read = 0", params![aid])?;
-    }
-    tx.commit()?;
-    let mut rest_count = 0usize;
-    for aid in rest_ids {
-        if set_field(conn, aid, "read", true).is_ok() { rest_count += 1; }
-    }
-    Ok(local_count + rest_count)
+    mark_ids_read_changed(conn, &ids)
+}
+
+/// Count-only wrapper for the view-wide bulk mark-read service.
+pub fn mark_all_read(conn: &Connection, query: &ArticleQuery) -> AppResult<usize> {
+    Ok(mark_all_read_changed(conn, query)?.len())
 }
 
 // ───────────────────────── Outbox persistence & state machine ─────────────────────────
@@ -985,6 +1030,68 @@ mod tests {
         for i in &intents { assert!(i.desired_value); assert_eq!(i.field, "read"); assert_eq!(i.delivery_state, "pending"); }
         // Legacy db::mark_all_read only touches local rows.
         assert_eq!(crate::db::mark_all_read(&conn, &crate::models::ArticleQuery::All, true).unwrap(), 0);
+    }
+
+    #[test]
+    fn mark_ids_read_only_touches_resolved_ids_and_keeps_rest_intents_per_article() {
+        let conn = db();
+        account(&conn);
+        let r1 = repository::upsert_entry(&conn, "acc-1", 1, &entry(101, "<p>1</p>", "unread", false)).unwrap().local_article_id;
+        let r2 = repository::upsert_entry(&conn, "acc-1", 1, &entry(102, "<p>2</p>", "unread", false)).unwrap().local_article_id;
+        let r3 = repository::upsert_entry(&conn, "acc-1", 1, &entry(103, "<p>3</p>", "unread", false)).unwrap().local_article_id;
+
+        let local_feed = crate::db::insert_feed(&conn, "https://local.example/feed.xml", None, "Local", None, crate::models::SourceType::Rss, None).unwrap();
+        let local = crate::db::NewArticle {
+            guid: "local-1".into(),
+            url: None,
+            title: "Local".into(),
+            author: None,
+            summary: None,
+            content_html: None,
+            body_text: String::new(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        crate::db::upsert_article(&conn, local_feed, &local, false, &[]).unwrap();
+        let local_id: i64 = conn.query_row("SELECT id FROM articles WHERE feed_id = ?1", params![local_feed], |r| r.get(0)).unwrap();
+
+        // The snapshot selects one local article and two of three REST rows.
+        let selected = [r1, local_id, r2];
+        let changed = states::mark_ids_read_changed(&conn, &selected).unwrap();
+        let mut sorted_changed = changed.clone();
+        sorted_changed.sort_unstable();
+        let mut sorted_selected = selected.to_vec();
+        sorted_selected.sort_unstable();
+        assert_eq!(sorted_changed, sorted_selected, "only the rows actually flipped are returned for in-place cache patching");
+        assert!(crate::db::get_article(&conn, r1).unwrap().is_read);
+        assert!(crate::db::get_article(&conn, r2).unwrap().is_read);
+        assert!(crate::db::get_article(&conn, local_id).unwrap().is_read);
+        assert!(!crate::db::get_article(&conn, r3).unwrap().is_read);
+        let intents = states::list_intents(&conn, "acc-1").unwrap();
+        assert_eq!(intents.len(), 2, "only selected REST rows get intents");
+        let remote_ids: Vec<i64> = intents.iter().map(|i| i.remote_entry_id).collect();
+        assert_eq!(remote_ids, vec![101, 102]);
+
+        // A refresh adds another REST entry after the action captured its ids.
+        // Replaying that captured snapshot neither includes the new row nor
+        // creates duplicate intents for the already-read selection.
+        let r4 = repository::upsert_entry(&conn, "acc-1", 1, &entry(104, "<p>4</p>", "unread", false)).unwrap().local_article_id;
+        assert!(states::mark_ids_read_changed(&conn, &selected).unwrap().is_empty());
+        assert!(!crate::db::get_article(&conn, r3).unwrap().is_read);
+        assert!(!crate::db::get_article(&conn, r4).unwrap().is_read);
+        assert_eq!(states::list_intents(&conn, "acc-1").unwrap().len(), 2);
+
+        assert_eq!(states::mark_ids_read(&conn, &[r3, r4]).unwrap(), 2);
+        assert!(crate::db::get_article(&conn, r3).unwrap().is_read);
+        assert!(crate::db::get_article(&conn, r4).unwrap().is_read);
+        assert_eq!(states::list_intents(&conn, "acc-1").unwrap().len(), 4);
+
+        // View-wide commands also expose concrete changed ids (locals + REST)
+        // so the client can update every cached row without a list refetch.
+        let r5 = repository::upsert_entry(&conn, "acc-1", 1, &entry(105, "<p>5</p>", "unread", false)).unwrap().local_article_id;
+        let changed_all = states::mark_all_read_changed(&conn, &crate::models::ArticleQuery::All).unwrap();
+        assert_eq!(changed_all, vec![r5]);
     }
 
     #[test]

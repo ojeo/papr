@@ -663,6 +663,15 @@ function AppearanceSection() {
           />
         </Row>
         <Row
+          label={t("settings.appearance.hoverPreview")}
+          desc={t("settings.appearance.hoverPreviewDesc")}
+        >
+          <Toggle
+            checked={prefs.showHoverPreview}
+            onChange={(v) => setPref({ showHoverPreview: v })}
+          />
+        </Row>
+        <Row
           label={t("settings.appearance.reduceMotion")}
           desc={t("settings.appearance.reduceMotionDesc")}
         >

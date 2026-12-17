@@ -124,6 +124,8 @@
     "menuRemoveReadLater": "从稍后读移除",
     "menuMarkRead": "标为已读",
     "menuMarkUnread": "标为未读",
+    "menuMarkAboveRead": "标记以上为已读",
+    "menuMarkBelowRead": "标记以下为已读",
     "menuCopyLink": "复制链接",
     "linkCopied": "链接已复制",
     "countArticles": "{{count}}{{suffix}} 篇",
@@ -308,6 +310,8 @@
       "sidebarCounts": "侧栏显示未读计数",
       "cardThumbs": "文章卡片显示缩略图",
       "cardThumbsDesc": "仅在卡片视图下生效",
+      "hoverPreview": "文章悬浮预览",
+      "hoverPreviewDesc": "鼠标停留在文章上时显示较完整的概览",
       "reduceMotion": "减少动效",
       "reduceMotionDesc": "关闭界面过渡与动画"
     },

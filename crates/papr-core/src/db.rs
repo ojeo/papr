@@ -1779,6 +1779,101 @@ pub fn list_articles(
     Ok(rows)
 }
 
+/// One page of the article list together with a stable watermark for the
+/// database snapshot it was read from.
+///
+/// The article list uses offset pagination and can be refreshed while the
+/// user is acting on it. A caller that wants to mark a range relative to a
+/// row (above/below) passes this watermark back to
+/// [`list_article_ids_on_side`], which ignores rows inserted after the page
+/// was read. Both reads happen inside one deferred transaction so a writer
+/// committing between `list_articles` and `MAX(id)` cannot produce a
+/// watermark that includes rows the page did not contain.
+pub fn list_articles_page(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    search: Option<&str>,
+    oldest_first: bool,
+    limit: i64,
+    offset: i64,
+) -> AppResult<(Vec<ArticleSummary>, i64)> {
+    let tx = conn.unchecked_transaction()?;
+    let articles = list_articles(
+        &tx, query, unread_only, search, oldest_first, limit, offset,
+    )?;
+    let watermark: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM articles",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.commit()?;
+    Ok((articles, watermark))
+}
+
+/// Resolve the unread article ids strictly above or below `anchor_id` in the
+/// current article-list order, capped at `snapshot_max_id`.
+///
+/// "Above" means earlier in the displayed order, so it flips with
+/// `oldest_first`; the clicked article itself is never included. The watermark
+/// is the part that makes a concurrent refresh safe: a feed fetch that inserts
+/// a new row after the list page was read gets a larger id and is excluded even
+/// if it lands above the anchor (for example through a backdated
+/// `published_at`). Callers pass the returned concrete ids to the unified read
+/// state service, so each selected REST article gets its own outbox intent.
+pub fn list_article_ids_on_side(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    oldest_first: bool,
+    anchor_id: i64,
+    above: bool,
+    snapshot_max_id: i64,
+) -> AppResult<Vec<i64>> {
+    let anchor_sort_at: Option<String> = conn
+        .query_row(
+            "SELECT datetime(COALESCE(published_at, fetched_at)) FROM articles WHERE id = ?1",
+            params![anchor_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(anchor_sort_at) = anchor_sort_at else {
+        return Ok(Vec::new());
+    };
+
+    let (mut where_clauses, mut binds) = article_filter(query, unread_only);
+    // Only rows that still need a change are targets. This mirrors the
+    // selection predicate of `mark_all_read` and keeps the returned count
+    // equal to the number of articles actually flipped.
+    where_clauses.push("a.is_read = 0".into());
+    where_clauses.push("a.id <= ?".into());
+    binds.push(Value::Integer(snapshot_max_id));
+    where_clauses.push("a.id <> ?".into());
+    binds.push(Value::Integer(anchor_id));
+
+    // Before the anchor in the displayed order: smaller in ASC, larger in
+    // DESC. Sorting on the same `datetime(COALESCE(...))` expression as
+    // `article_order` also handles the mixed date formats correctly.
+    let cmp = if oldest_first == above { "<" } else { ">" };
+    let sort_expr = "datetime(COALESCE(a.published_at, a.fetched_at))";
+    where_clauses.push(format!(
+        "({sort_expr} {cmp} ? OR ({sort_expr} = ? AND a.id {cmp} ?))"
+    ));
+    binds.push(Value::Text(anchor_sort_at.clone()));
+    binds.push(Value::Text(anchor_sort_at));
+    binds.push(Value::Integer(anchor_id));
+
+    let sql = format!(
+        "SELECT a.id FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE {}",
+        where_clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(binds), |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Scan stored articles that have no thumbnail but whose feed or extracted
 /// body HTML embeds an image, returning the `(id, image_url)` pairs to adopt.
 /// Reads only — paired with `apply_card_images` so the caller can run this
@@ -5099,6 +5194,124 @@ mod tests {
             [dated_id, dateless_id],
             "oldest-first: the earlier-published dated article must come first"
         );
+    }
+
+    #[test]
+    fn relative_article_targets_follow_display_order_and_snapshot_watermark() {
+        let (conn, fixture) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles WHERE id = ?1", [fixture], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute("DELETE FROM articles WHERE id = ?1", [fixture])
+            .unwrap();
+
+        let insert_dated = |guid: &str, published_at: &str| -> i64 {
+            let a = NewArticle {
+                guid: guid.into(),
+                url: None,
+                title: guid.into(),
+                author: None,
+                summary: None,
+                content_html: None,
+                body_text: String::new(),
+                image_url: None,
+                published_at: Some(published_at.into()),
+                enclosures: Vec::new(),
+            };
+            upsert_article(&conn, feed_id, &a, false, &[]).unwrap();
+            conn.query_row("SELECT id FROM articles WHERE guid = ?1", [guid], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let a = insert_dated("a", "2024-05-05T10:00:00+00:00");
+        let b = insert_dated("b", "2024-05-04T10:00:00+00:00");
+        let c = insert_dated("c", "2024-05-03T10:00:00+00:00");
+        // Same instant as c, with a larger id: newest-first puts d above c,
+        // oldest-first puts c above d.
+        let d = insert_dated("d", "2024-05-03T10:00:00+00:00");
+
+        let sorted = |mut ids: Vec<i64>| {
+            ids.sort_unstable();
+            ids
+        };
+        let (page, watermark) = list_articles_page(
+            &conn, &ArticleQuery::All, false, None, false, 50, 0,
+        )
+        .unwrap();
+        assert_eq!(page.len(), 4);
+        assert_eq!(watermark, d);
+
+        // Newest-first display: a, b, d, c. Anchor b excludes itself.
+        let above_newest = list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, false, b, true, watermark,
+        )
+        .unwrap();
+        let below_newest = list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, false, b, false, watermark,
+        )
+        .unwrap();
+        assert_eq!(above_newest, vec![a]);
+        assert_eq!(sorted(below_newest), sorted(vec![c, d]));
+
+        // Oldest-first display: c, d, b, a.
+        let above_oldest = list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, true, b, true, watermark,
+        )
+        .unwrap();
+        let below_oldest = list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, true, b, false, watermark,
+        )
+        .unwrap();
+        assert_eq!(sorted(above_oldest), sorted(vec![c, d]));
+        assert_eq!(below_oldest, vec![a]);
+
+        // A refresh adds a backdated article below b (id > the page's
+        // watermark). The old snapshot must not include it; a fresh snapshot
+        // does. This is the race the watermark exists to close.
+        let refreshed = insert_dated("refreshed", "2024-05-01T10:00:00+00:00");
+        assert!(refreshed > watermark);
+        let stale_below = list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, false, b, false, watermark,
+        )
+        .unwrap();
+        assert!(!stale_below.contains(&refreshed));
+        let fresh_below = list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, false, b, false, refreshed,
+        )
+        .unwrap();
+        assert!(fresh_below.contains(&refreshed));
+
+        // Already-read rows are not targets: the returned count tracks changed
+        // articles, and they never spam the sync queue.
+        conn.execute("UPDATE articles SET is_read = 1 WHERE id = ?1", [c])
+            .unwrap();
+        let after_read = list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, false, b, false, refreshed,
+        )
+        .unwrap();
+        assert!(!after_read.contains(&c));
+        assert!(after_read.contains(&d));
+
+        // Missing anchors (deleted by retention between menu open and click)
+        // produce no selection instead of an error.
+        assert!(list_article_ids_on_side(
+            &conn, &ArticleQuery::All, false, false, 999_999, true, refreshed,
+        )
+        .unwrap()
+        .is_empty());
+
+        // Production article-list reads use a pooled `query_only` connection;
+        // the deferred read transaction behind the page/watermark pair must
+        // still be allowed in that mode.
+        conn.pragma_update(None, "query_only", true).unwrap();
+        let (_, read_only_watermark) = list_articles_page(
+            &conn, &ArticleQuery::All, false, None, false, 50, 0,
+        )
+        .unwrap();
+        assert_eq!(read_only_watermark, refreshed);
     }
 
     // ── feed rename vs. refresh ──────────────────────────────────────

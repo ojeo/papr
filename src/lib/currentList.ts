@@ -5,6 +5,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { useUi } from "../store";
 import type { ArticleSummary } from "../types";
+import { articlePageItems, type ArticlePage } from "./articlePages";
 
 export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
   const { query, unreadOnly, sortOldest, listAnchor } = useUi.getState();
@@ -14,6 +15,6 @@ export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
     unreadOnly,
     sortOldest,
     listAnchor,
-  ]) as { pages: ArticleSummary[][] } | undefined;
-  return inf?.pages.flat() ?? [];
+  ]) as { pages: ArticlePage[] } | undefined;
+  return inf?.pages.flatMap(articlePageItems) ?? [];
 }

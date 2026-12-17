@@ -5,6 +5,7 @@ import { imageBytes, type ImageBytesResponse } from "./lib/imageBytes";
 import type {
   AiEvent,
   ArticleDetail,
+  ArticleListPage,
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
@@ -12,6 +13,7 @@ import type {
   Feed,
   Folder,
   Highlight,
+  MarkedReadResult,
   NewsletterInput,
   NewsletterSource,
   RefreshProgress,
@@ -19,6 +21,7 @@ import type {
   RuleAction,
   RuleField,
   RulePreview,
+  RelativeMarkReadRequest,
   SmartCounts,
   Tag,
   TranslateEvent,
@@ -116,6 +119,26 @@ export const listArticles = (
     offset,
   });
 
+/** Article-list page with the `MAX(id)` watermark for the same database read
+ *  snapshot. Used by the virtualized article list so above/below mark-read
+ *  actions stay bounded to rows that existed when the user saw that list. */
+export const listArticlesPage = (
+  query: ArticleQuery,
+  unreadOnly: boolean,
+  search: string | null,
+  oldestFirst: boolean,
+  limit: number,
+  offset: number,
+) =>
+  invoke<ArticleListPage>("list_articles_page", {
+    query,
+    unreadOnly,
+    search,
+    oldestFirst,
+    limit,
+    offset,
+  });
+
 /** 0-based position of `articleId` in the list these filters produce, or null
  *  when it isn't in that list (filtered out / different feed). Drives paging the
  *  middle pane down to an article opened from search. */
@@ -141,7 +164,12 @@ export const markStarred = (id: number, starred: boolean) =>
 export const markReadLater = (id: number, value: boolean) =>
   invoke<void>("mark_read_later", { id, value });
 export const markAllRead = (query: ArticleQuery) =>
-  invoke<number>("mark_all_read", { query });
+  invoke<MarkedReadResult>("mark_all_read", { query });
+/** Resolve the snapshot-bounded targets on the backend and mark them read in
+ *  one command. `snapshotMaxId` excludes rows inserted by a refresh after the
+ *  corresponding list page was read. */
+export const markRelativeRead = (request: RelativeMarkReadRequest) =>
+  invoke<MarkedReadResult>("mark_relative_read", { ...request });
 export const smartCounts = () => invoke<SmartCounts>("smart_counts");
 
 // ── full-text extraction ──

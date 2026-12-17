@@ -3,12 +3,15 @@
 
 import { useQueryClient } from "@tanstack/react-query";
 import * as api from "../api";
+import {
+  patchArticlesInPage,
+  type ArticlePage,
+  type ArticleStatePatch,
+} from "../lib/articlePages";
 import { errorText } from "../lib/errors";
 import type { ArticleSummary } from "../types";
 
-type Patch = Partial<
-  Pick<ArticleSummary, "isRead" | "isStarred" | "readLater">
->;
+type Patch = ArticleStatePatch;
 
 /**
  * Shared article mutations. `onError` (when supplied) is called with a
@@ -18,30 +21,42 @@ type Patch = Partial<
 export function useArticleActions(onError?: (msg: string) => void) {
   const qc = useQueryClient();
 
-  /** Optimistically patch an article across every cache that may hold it. */
-  const patch = (id: number, p: Patch) => {
+  /** Optimistically patch a set of articles across every cache that may hold
+   *  them, in one pass. */
+  const patchMany = (ids: number[], p: Patch) => {
+    if (ids.length === 0) return;
+    const targets = new Set(ids);
     // Paginated browse lists.
     qc.setQueriesData({ queryKey: ["articles"] }, (old: any) => {
       if (!old?.pages) return old;
       return {
         ...old,
-        pages: old.pages.map((page: ArticleSummary[]) =>
-          page.map((x) => (x.id === id ? { ...x, ...p } : x)),
+        pages: old.pages.map((page: ArticlePage) =>
+          page && typeof page === "object"
+            ? patchArticlesInPage(page, targets, p)
+            : page,
         ),
       };
     });
     // Flat result arrays: hybrid search and the command-palette search.
     const patchFlat = (old: any) =>
       Array.isArray(old)
-        ? old.map((x: ArticleSummary) => (x.id === id ? { ...x, ...p } : x))
+        ? old.map((x: ArticleSummary) =>
+            targets.has(x.id) ? { ...x, ...p } : x,
+          )
         : old;
     qc.setQueriesData({ queryKey: ["search"] }, patchFlat);
     qc.setQueriesData({ queryKey: ["cp-search"] }, patchFlat);
     // The open article detail.
-    qc.setQueryData(["article", id], (old: any) =>
-      old ? { ...old, ...p } : old,
-    );
+    for (const id of targets) {
+      qc.setQueryData(["article", id], (old: any) =>
+        old ? { ...old, ...p } : old,
+      );
+    }
   };
+
+  /** Optimistically patch one article across every cache that may hold it. */
+  const patch = (id: number, p: Patch) => patchMany([id], p);
 
   const refreshLists = () => {
     qc.invalidateQueries({ queryKey: ["counts"] });
@@ -79,8 +94,18 @@ export function useArticleActions(onError?: (msg: string) => void) {
     }
   };
 
-  // After a bulk operation (mark-all-read) potentially every article's state
-  // changed, so optimistic patching can't cover it.
+  /** Apply a bulk mark-read result without refetching the current article list.
+   *  Rows that became read stay in their existing positions (and remain in an
+   *  unread-only view until that view is fetched again); counts refetch now. */
+  const applyReadResult = (ids: number[]) => {
+    if (ids.length === 0) return;
+    patchMany(ids, { isRead: true });
+    refreshLists();
+  };
+
+  // After a structural bulk operation (feed/folder changes, retagging, import)
+  // potentially every list membership changed, so optimistic patching can't
+  // cover it.
   const refreshAfterBulk = () => refreshArticleKeys();
 
   // After a manual feed refresh new articles may have arrived; `storage-stats`
@@ -89,6 +114,7 @@ export function useArticleActions(onError?: (msg: string) => void) {
 
   return {
     patch,
+    applyReadResult,
     refreshAfterBulk,
     refreshAfterFetch,
     async setRead(id: number, read: boolean) {

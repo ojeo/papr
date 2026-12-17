@@ -128,6 +128,33 @@ export interface ArticleSummary {
   readLater: boolean;
 }
 
+/** One page of the article list plus the max article id at the same read
+ *  snapshot. Relative mark-read actions use the watermark to exclude articles
+ *  inserted by a refresh after this page was fetched. */
+export interface ArticleListPage {
+  articles: ArticleSummary[];
+  watermark: number;
+}
+
+/** Mark unread articles strictly above/below `anchorId` in the view captured
+ *  by `query`/`unreadOnly`/`oldestFirst`, bounded to ids in the list snapshot. */
+export interface RelativeMarkReadRequest {
+  query: ArticleQuery;
+  unreadOnly: boolean;
+  oldestFirst: boolean;
+  anchorId: number;
+  above: boolean;
+  snapshotMaxId: number;
+}
+
+/** Result of a bulk read-state command. `ids` contains only rows that actually
+ *  flipped to read, letting the UI patch cached rows in place rather than
+ *  refetching the article list and making it jump. */
+export interface MarkedReadResult {
+  count: number;
+  ids: number[];
+}
+
 export interface ArticleDetail {
   id: number;
   feedId: number;

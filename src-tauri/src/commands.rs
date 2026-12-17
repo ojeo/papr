@@ -379,6 +379,41 @@ pub async fn list_articles(
     )
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleListPage {
+    articles: Vec<ArticleSummary>,
+    /// `MAX(articles.id)` at the same consistent read snapshot as `articles`.
+    /// The frontend stores this with a relative-read menu so a refresh that
+    /// inserts rows while the menu is open cannot enlarge the selection.
+    watermark: i64,
+}
+
+/// Same filters as `list_articles`, but also returns the snapshot watermark
+/// used to bound the list's above/below read actions.
+#[tauri::command]
+pub async fn list_articles_page(
+    state: State<'_, AppState>,
+    query: ArticleQuery,
+    unread_only: bool,
+    search: Option<String>,
+    oldest_first: bool,
+    limit: i64,
+    offset: i64,
+) -> AppResult<ArticleListPage> {
+    let conn = state.read().await;
+    let (articles, watermark) = db::list_articles_page(
+        &conn,
+        &query,
+        unread_only,
+        search.as_deref(),
+        oldest_first,
+        limit,
+        offset,
+    )?;
+    Ok(ArticleListPage { articles, watermark })
+}
+
 /// 0-based position of `article_id` in the list `query` would produce (same
 /// unread filter + sort), or `None` if it isn't in that list. The frontend uses
 /// it to page the virtual list down to an article opened from search and scroll
@@ -420,6 +455,34 @@ async fn refresh_unread_surfaces(app: &AppHandle) {
     crate::tray::refresh(app).await;
 }
 
+/// Refresh native unread surfaces and schedule a REST outbox flush when a
+/// verified account is active. Shared by view-wide and relative (above/below)
+/// mark-read commands.
+///
+/// Deliberately does NOT emit `feeds-updated`: that event refetches the active
+/// article list, which would make rows disappear immediately after a read
+/// action. The command result returns the changed ids so the webview patches
+/// its cached rows in place and only refreshes counts/feeds, keeping the user's
+/// current list position stable.
+async fn finish_bulk_read(app: &AppHandle) -> AppResult<()> {
+    refresh_unread_surfaces(app).await;
+    let state = app.state::<AppState>();
+    if let Some(acc) = {
+        let conn = state.db.lock().await;
+        miniflux_rest::accounts::active_account(&conn)?
+    } {
+        kick_rest_outbox_if_needed(
+            app,
+            miniflux_rest::states::StateRoute::Rest {
+                article_id: 0,
+                account_id: acc.account_id,
+                remote_entry_id: 0,
+            },
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
     let route = {
@@ -449,22 +512,66 @@ pub async fn mark_read_later(state: State<'_, AppState>, id: i64, value: bool) -
     db::set_read_later(&conn, id, value)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkedReadResult {
+    count: usize,
+    /// The rows that actually flipped from unread to read. The frontend patches
+    /// these ids into its cached lists so read rows stay in place (no refetch /
+    /// list jump) while unread-only membership catches up on the next fetch.
+    ids: Vec<i64>,
+}
+
 #[tauri::command]
-pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<usize> {
-    let n = {
+pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<MarkedReadResult> {
+    let changed = {
         let state = app.state::<AppState>();
         let conn = state.db.lock().await;
-        miniflux_rest::states::mark_all_read(&conn, &query)?
+        miniflux_rest::states::mark_all_read_changed(&conn, &query)?
     };
-    let _ = app.emit("feeds-updated", 0);
-    refresh_unread_surfaces(&app).await;
-    {
+    finish_bulk_read(&app).await?;
+    Ok(MarkedReadResult {
+        count: changed.len(),
+        ids: changed,
+    })
+}
+
+/// Mark unread articles above or below `anchor_id` in the current list order.
+/// The target ids are resolved once, under the writer lock, before any state is
+/// changed; `snapshot_max_id` additionally excludes rows inserted by a refresh
+/// after the list page was read. Therefore a concurrent refresh can add new
+/// unread articles but they can never be swallowed by this action.
+#[tauri::command]
+pub async fn mark_relative_read(
+    app: AppHandle,
+    query: ArticleQuery,
+    unread_only: bool,
+    oldest_first: bool,
+    anchor_id: i64,
+    above: bool,
+    snapshot_max_id: i64,
+) -> AppResult<MarkedReadResult> {
+    let changed = {
         let state = app.state::<AppState>();
-        if let Some(acc) = { let conn = state.db.lock().await; miniflux_rest::accounts::active_account(&conn)? } {
-            kick_rest_outbox_if_needed(&app, miniflux_rest::states::StateRoute::Rest { article_id: 0, account_id: acc.account_id, remote_entry_id: 0 });
-        }
+        let conn = state.db.lock().await;
+        let ids = db::list_article_ids_on_side(
+            &conn,
+            &query,
+            unread_only,
+            oldest_first,
+            anchor_id,
+            above,
+            snapshot_max_id,
+        )?;
+        miniflux_rest::states::mark_ids_read_changed(&conn, &ids)?
+    };
+    if !changed.is_empty() {
+        finish_bulk_read(&app).await?;
     }
-    Ok(n)
+    Ok(MarkedReadResult {
+        count: changed.len(),
+        ids: changed,
+    })
 }
 
 #[derive(Serialize)]

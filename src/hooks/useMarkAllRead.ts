@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useUi } from "../store";
 import { reportError, toast } from "../toast";
+import type { RelativeMarkReadRequest } from "../types";
 import {
   anchorRectFromElement,
   type AnchorRect,
@@ -53,12 +54,30 @@ export function useMarkAllRead() {
   /** Apply the bulk read state now and refresh everything it can affect. */
   const run = useCallback(async (request: MarkAllReadRequest) => {
     try {
-      const n = await api.markAllRead(request.query);
-      actionsRef.current.refreshAfterBulk();
+      const result = await api.markAllRead(request.query);
+      actionsRef.current.applyReadResult(result.ids);
       const tr = tRef.current;
       toast.show(
-        n > 0
-          ? tr("articleList.markedReadToast", { count: n })
+        result.count > 0
+          ? tr("articleList.markedReadToast", { count: result.count })
+          : tr("articleList.nothingToMark"),
+      );
+    } catch (e) {
+      reportError(e);
+    }
+  }, []);
+
+  /** Mark only the snapshot-bounded articles above/below an anchor. Unlike the
+   *  view-wide action this is not gated by `confirmMarkAllRead`: the user has
+   *  already chosen a precise side of one article from its context menu. */
+  const runRelative = useCallback(async (request: RelativeMarkReadRequest) => {
+    try {
+      const result = await api.markRelativeRead(request);
+      actionsRef.current.applyReadResult(result.ids);
+      const tr = tRef.current;
+      toast.show(
+        result.count > 0
+          ? tr("articleList.markedReadToast", { count: result.count })
           : tr("articleList.nothingToMark"),
       );
     } catch (e) {
@@ -86,5 +105,8 @@ export function useMarkAllRead() {
     [run],
   );
 
-  return useMemo(() => ({ request, run }), [request, run]);
+  return useMemo(
+    () => ({ request, run, runRelative }),
+    [request, run, runRelative],
+  );
 }

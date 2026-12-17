@@ -124,6 +124,8 @@
     "menuRemoveReadLater": "あとで読むから削除",
     "menuMarkRead": "既読にする",
     "menuMarkUnread": "未読にする",
+    "menuMarkAboveRead": "上を既読にする",
+    "menuMarkBelowRead": "下を既読にする",
     "menuCopyLink": "リンクをコピー",
     "linkCopied": "リンクをコピーしました",
     "countArticles": "{{count}}{{suffix}} 件",
@@ -308,6 +310,8 @@
       "sidebarCounts": "サイドバーに未読数を表示",
       "cardThumbs": "記事カードにサムネイルを表示",
       "cardThumbsDesc": "カード表示でのみ有効です",
+      "hoverPreview": "記事のホバープレビューを表示",
+      "hoverPreviewDesc": "記事にカーソルを止めると詳細な概要を表示します",
       "reduceMotion": "視差効果を減らす",
       "reduceMotionDesc": "画面のトランジションとアニメーションを無効にします"
     },
